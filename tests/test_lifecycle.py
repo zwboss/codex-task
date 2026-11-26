@@ -310,6 +310,43 @@ class LifecycleTests(Harness):
         self.assertEqual((env['CODEX_TASK_PROTECTED_REPOS'], env['CODEX_TASK_BLOCKED_SSH'], env['CODEX_TASK_BLOCK_CLAUDE']),
                          ('', '', ''))
 
+    def test_workspace_write_sandbox_and_task_directory(self):
+        ops = self.base / 'ops'
+        ops.mkdir()
+        (ops / 'live-release').mkdir()
+        policy = self.base / 'ww-policy.json'
+        policy.write_text(json.dumps(dict(sandbox='workspace-write', network_access=True, ops_root=str(ops))))
+        self.env['CODEX_TASK_POLICY'] = str(policy)
+        run = self.task_start('opsjob', 'instant write a script', '--new', '--add-dir', ops / 'opsjob')
+        self.wait(run)
+        meta = self.meta(run)
+        self.assertEqual((meta['sandbox'], meta['network_access'], meta['writable_roots']),
+                         ('workspace-write', True, [str((ops / 'opsjob').resolve())]))
+        self.assertEqual(meta['reported_sandbox_policy']['type'], 'workspaceWrite')
+        self.assertTrue((ops / 'opsjob').is_dir())
+        for bad in (ops, ops / 'live-release', ops / 'other-task', self.base / 'elsewhere' / 'opsjob'):
+            file = self.base / 'p-bad'
+            file.write_text('instant x')
+            p = self.run_cli('start', '--task', 'opsjob', '--cwd', self.work, '--prompt-file', file, '--add-dir', bad)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn('--add-dir 只能是', p.stderr)
+        # a server that grants less than asked is refused, not silently accepted
+        (self.work / 'narrow-sandbox').touch()
+        file = self.base / 'p-narrow'
+        file.write_text('instant x')
+        p = self.run_cli('start', '--task', 'opsjob2', '--new', '--cwd', self.work, '--prompt-file', file,
+                         '--add-dir', ops / 'opsjob2')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('sandbox differs', p.stdout)
+
+    def test_add_dir_needs_workspace_write(self):
+        file = self.base / 'p-full'
+        file.write_text('instant x')
+        p = self.run_cli('start', '--task', 'full', '--new', '--cwd', self.work, '--prompt-file', file,
+                         '--add-dir', self.base / 'full')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('只在策略 sandbox=workspace-write', p.stderr)
+
     def test_close_refuses_running_task(self):
         run = self.task_start('live', 'hold', '--new')
         p = self.run_cli('close', 'live')

@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import traceback
+from pathlib import Path
 
 
 from task_io import atomic, load, locked, process_state, save
@@ -270,8 +271,12 @@ class Server:
         self.rpc('initialize', clientInfo=dict(name='codex_task', title='Codex Task', version='1'))
         self.write(dict(method='initialized', params={}))
         m = self.meta
-        params = dict(cwd=m['cwd'], model=m['model'], approvalPolicy='never',
-                      sandbox='danger-full-access', config=dict(model_reasoning_effort=m['effort']))
+        sandbox = m.get('sandbox', 'danger-full-access')
+        config = dict(model_reasoning_effort=m['effort'])
+        if sandbox == 'workspace-write':
+            config['sandbox_workspace_write'] = dict(writable_roots=m.get('writable_roots') or [],
+                                                     network_access=bool(m.get('network_access')))
+        params = dict(cwd=m['cwd'], model=m['model'], approvalPolicy='never', sandbox=sandbox, config=config)
         method = 'thread/start'
         if m['resumed_from']:
             method = 'thread/resume'
@@ -281,12 +286,22 @@ class Server:
         self.thread = r['thread']['id']
         if not self.thread or (m['resumed_from'] and self.thread != m['resumed_from']):
             raise ValueError('unexpected thread identity')
-        if r['sandbox']['type'] != 'dangerFullAccess' or r['approvalPolicy'] != 'never':
-            raise RuntimeError('app-server did not grant requested full access and never approval')
+        granted = r['sandbox']
+        if r['approvalPolicy'] != 'never':
+            raise RuntimeError('app-server did not grant never approval')
+        if sandbox == 'danger-full-access' and granted['type'] != 'dangerFullAccess':
+            raise RuntimeError('app-server did not grant requested full access')
+        if sandbox == 'workspace-write':
+            # Codex must confine writes as asked: refuse to run with a wider or narrower sandbox.
+            roots = {str(Path(x).resolve()) for x in granted.get('writableRoots') or []}
+            missing = [x for x in m.get('writable_roots') or [] if str(Path(x).resolve()) not in roots]
+            if (granted['type'] != 'workspaceWrite' or missing
+                    or bool(granted.get('networkAccess')) != bool(m.get('network_access'))):
+                raise RuntimeError(f'app-server sandbox differs from the request: {granted}')
         if not self.thread_lock:
             self.lock_thread(self.thread)
         self.state('starting', session_id=self.thread, reported_model=r['model'],
-                   reported_sandbox='danger-full-access', reported_approval=r['approvalPolicy'],
+                   reported_sandbox=sandbox, reported_sandbox_policy=granted, reported_approval=r['approvalPolicy'],
                    reported_reasoning_effort=r.get('reasoningEffort'))
         self.new_turn((self.run / 'prompt.md').read_bytes().decode('utf-8'))
         while True:

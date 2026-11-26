@@ -15,6 +15,10 @@ File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is op
   masked_ssh_identities_of   ssh hosts whose IdentityFile keys are masked too
   root_hosts           ssh host aliases that log in as root (the audit flags them as root login)
   task_template        path of the brief template printed by `codex-task template`
+  sandbox              "danger-full-access" (default; isolate the worker some other way, e.g. systemd) or
+                       "workspace-write" (Codex's own sandbox: writes only to the run's cwd and --add-dir)
+  network_access       with workspace-write: allow network (default false)
+  ops_root             directory whose per-task subdirectory `--add-dir` may grant: only <ops_root>/<task name>
 """
 import json
 import os
@@ -22,7 +26,8 @@ from pathlib import Path
 
 DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, design_model=None,
                 draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
-                masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None)
+                masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None,
+                sandbox='danger-full-access', network_access=False, ops_root=None)
 
 
 def path():

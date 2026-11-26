@@ -203,6 +203,18 @@ def start_run(a, *, prepare=None):
         if found:
             sys.exit(f"codex-task: {policy['design_model']} 的方案任务单只放用户原话和必要背景，不放草稿或倾向；"
                      f'任务单里出现了：{"、".join(found)}')
+    writable = []
+    for extra in a.add_dir or []:
+        # Only the task's own directory under the policy's ops_root: everything else there may be live.
+        root = policy['ops_root'] and Path(policy['ops_root']).expanduser().resolve()
+        want = Path(extra).expanduser().resolve()
+        if policy['sandbox'] != 'workspace-write':
+            sys.exit('codex-task: --add-dir 只在策略 sandbox=workspace-write 时有意义（完全访问模式下 Codex 本来就能写任何地方）')
+        if not root or want.parent != root or want.name != a.task:
+            sys.exit(f"codex-task: --add-dir 只能是 <ops_root>/{a.task}（ops_root={policy['ops_root']}），"
+                     f'不接受 {extra}')
+        want.mkdir(exist_ok=True)
+        writable.append(str(want))
     if a.confirm and a.role != 'review':
         sys.exit('codex-task: --confirm requires --role review')
     if a.role == 'review':
@@ -214,11 +226,21 @@ def start_run(a, *, prepare=None):
     with task_lock(RUNS, name):
         resume, parent, prefix = plan_start(RUNS, name, a.role, a.new, a.confirm, policy['review_rounds'])
         return launch(cwd, prefix + prompt, resume, a.model, a.effort, parent, a.label or name, a.readonly,
-                      a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm)
+                      a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
+                      writable=writable)
+
+
+def sandbox_settings(writable):
+    from task_policy import load as load_policy
+    policy = load_policy()
+    if policy['sandbox'] not in ('danger-full-access', 'workspace-write'):
+        sys.exit(f"codex-task: 策略 sandbox 只能是 danger-full-access 或 workspace-write，不是 {policy['sandbox']}")
+    return dict(sandbox=policy['sandbox'], network_access=bool(policy['network_access']),
+                writable_roots=list(writable))
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
-           task=None, role=None, confirm=False):
+           task=None, role=None, confirm=False, writable=()):
     import hashlib
     import subprocess
     import uuid
@@ -235,7 +257,7 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
                 started_unix=time.time(), git=bool(root), cmd=[CODEX, 'app-server', '--listen', 'stdio://'],
-                status='starting')
+                status='starting', **sandbox_settings(writable))
     if readonly:
         meta.update(readonly_audit_version=2, readonly_verdict='只读未证实', readonly_violation=None)
     save(run / 'meta.json', meta)
@@ -347,12 +369,13 @@ def control(a, *, prepare=None):
         from task_lifecycle import plan_send, task_lock
         if not meta.get('task'):
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
-                          meta.get('label'), meta.get('readonly', False), prepare=prepare)
+                          meta.get('label'), meta.get('readonly', False), prepare=prepare,
+                          writable=meta.get('writable_roots', ()))
         with task_lock(RUNS, meta['task']):
             plan_send(RUNS, meta)
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
                           meta.get('label'), meta.get('readonly', False), prepare=prepare,
-                          task=meta['task'], role=meta.get('role'))
+                          task=meta['task'], role=meta.get('role'), writable=meta.get('writable_roots', ()))
     ack = run / ('ack-' + path.name)
     deadline = time.monotonic() + 120
     while not ack.exists():
@@ -628,6 +651,8 @@ def main(argv=None):
         s.add_argument('--effort', default=DEFAULT_EFFORT)
         s.add_argument('--label', help='searchable task label, inherited by send continuations')
         s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
+        s.add_argument('--add-dir', action='append', metavar='DIR',
+                       help='with policy sandbox=workspace-write: also writable, only <ops_root>/<task name>')
         s.add_argument('--confirm', action='store_true',
                        help='the one extra review round, only for fixes made after the second round')
         s.add_argument('--allow-concurrent', action='store_true', help='explicitly bypass workspace writer exclusion')

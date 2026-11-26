@@ -78,14 +78,22 @@ while True:
         if Path('fail-start').exists():
             print('fake startup failure', file=sys.stderr, flush=True)
             sys.exit(3)
-        assert p['approvalPolicy'] == 'never' and p['sandbox'] == 'danger-full-access'
+        assert p['approvalPolicy'] == 'never' and p['sandbox'] in ('danger-full-access', 'workspace-write')
         if method == 'thread/resume':
             thread = p['threadId']
         elif home:
             (home / 'sessions/2026/01/01').mkdir(parents=True, exist_ok=True)
             (home / f'sessions/2026/01/01/rollout-2026-01-01T00-00-00-{thread}.jsonl').write_text('{}\n')
+        if p['sandbox'] == 'workspace-write':
+            ww = p['config'].get('sandbox_workspace_write', {})
+            granted = dict(type='workspaceWrite', writableRoots=[p['cwd']] + list(ww.get('writable_roots', [])),
+                           networkAccess=bool(ww.get('network_access')))
+            if Path('narrow-sandbox').exists():  # tests: the server grants less than asked
+                granted['writableRoots'] = [p['cwd']]
+        else:
+            granted = dict(type='dangerFullAccess')
         result = dict(thread=dict(id=thread), model=p['model'], approvalPolicy=p['approvalPolicy'],
-                      sandbox=dict(type='dangerFullAccess'), reasoningEffort=p['config']['model_reasoning_effort'])
+                      sandbox=granted, reasoningEffort=p['config']['model_reasoning_effort'])
     if method == 'turn/start':
         assert active is None and p['threadId'] == thread
         turn_number += 1
