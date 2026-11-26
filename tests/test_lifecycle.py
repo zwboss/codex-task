@@ -3,6 +3,7 @@ session reuse and rollover, and archiving that never touches running or foreign 
 import json
 import os
 import subprocess
+import unittest.mock
 import time
 from pathlib import Path
 
@@ -354,6 +355,12 @@ class LifecycleTests(Harness):
         self.assertEqual(profile['workspace_roots'], {str((ops / 'dr').resolve()): True})
         self.assertTrue(profile['network']['enabled'])
         self.assertEqual(self.meta(run)['reported_sandbox_policy']['type'], 'workspaceWrite')
+        from task_resources import worker_environment
+        with unittest.mock.patch.dict(os.environ, CODEX_TASK_POLICY=str(policy), SSH_AUTH_SOCK='/tmp/agent'):
+            self.assertNotIn('SSH_AUTH_SOCK', worker_environment(os.environ))
+        mask = self.meta(run)['resources']['path_mask']
+        if not mask['mechanism'].startswith('PrivateUsers'):
+            self.assertEqual(mask['status'], 'profile')
 
     def test_max_concurrent_refuses_one_more(self):
         policy = self.base / 'mc-policy.json'

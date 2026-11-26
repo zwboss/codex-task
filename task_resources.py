@@ -53,6 +53,9 @@ def worker_environment(source):
     env['CODEX_TASK_PROTECTED_REPOS'] = ':'.join(os.path.expanduser(r) for r in policy['protected_repos'])
     env['CODEX_TASK_BLOCKED_SSH'] = ':'.join(policy['blocked_ssh_hosts'])
     env['CODEX_TASK_BLOCK_CLAUDE'] = '1' if policy['block_claude'] else ''
+    if policy['deny_read']:
+        # Secrets are hidden from this worker: an inherited agent would hand it the keys anyway.
+        env.pop('SSH_AUTH_SOCK', None)
     return env
 
 
@@ -272,6 +275,10 @@ def launch_worker(run, meta, cli):
     mask = dict(mechanism='PrivateUsers=yes InaccessiblePaths=' if properties_mask else 'none',
                 requested=paths, effective=[], detail=detail, status='pending' if properties_mask else
                 ('degraded' if paths else 'empty'))
+    if not properties_mask and meta.get('deny_read'):
+        # No mount namespace here (e.g. macOS): Codex's own permission profile hides the paths instead.
+        mask = dict(mechanism='codex permission profile (deny_read)', requested=meta['deny_read'],
+                    effective=meta['deny_read'], detail=None, status='profile')
     resources['path_mask'] = mask
     meta['resources'] = resources
     save(run / 'meta.json', meta)
