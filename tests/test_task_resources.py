@@ -12,6 +12,21 @@ from task_io import process_cmdline, process_state
 from task_resources import MemoryPressure, cpu_properties, mask_paths, observe, usage
 
 
+
+def wait_until_zombie(pid, timeout=5):
+    """Let a child exit without reaping it. Linux has os.waitid(WNOWAIT); macOS lacks it, so poll."""
+    if hasattr(os, 'waitid'):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        return
+    import time
+    from task_io import process_state
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process_state(pid)[0] == b'Z':
+            return
+        time.sleep(0.02)
+    raise AssertionError(f'process {pid} did not become a zombie')
+
 class ResourceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -101,7 +116,7 @@ class ResourceTests(unittest.TestCase):
         self.assertTrue(argv)
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
         self.addCleanup(child.wait, timeout=5)
-        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        wait_until_zombie(child.pid)
         zstate, _ = process_state(child.pid)
         self.assertEqual(zstate, b'Z')
         child.wait(timeout=5)

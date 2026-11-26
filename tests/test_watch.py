@@ -31,6 +31,21 @@ def record(obj):
     return json.dumps(obj, ensure_ascii=False).encode() + b'\n'
 
 
+
+def wait_until_zombie(pid, timeout=5):
+    """Let a child exit without reaping it. Linux has os.waitid(WNOWAIT); macOS lacks it, so poll."""
+    if hasattr(os, 'waitid'):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        return
+    import time
+    from task_io import process_state
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process_state(pid)[0] == b'Z':
+            return
+        time.sleep(0.02)
+    raise AssertionError(f'process {pid} did not become a zombie')
+
 class WatchTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -220,7 +235,7 @@ class WatchTests(unittest.TestCase):
     def test_zombie_without_exit_code(self):
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
         self.addCleanup(child.wait, timeout=5)
-        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        wait_until_zombie(child.pid)
         save(self.run / 'meta.json', dict(self.meta, pid=child.pid))
         self.assertIn('worker disappeared', self.cli(rc=1)[-1])
 
