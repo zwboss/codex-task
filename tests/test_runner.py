@@ -5,14 +5,17 @@ from pathlib import Path
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 import uuid
 
+import conftest  # noqa: F401
 from task_server import approval
 
 ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, str(ROOT / 'codex_task.py')]
 
 
 def with_task(args):
@@ -27,7 +30,7 @@ class Harness(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        self.base = Path(tmp.name).resolve()
         self.work = self.base / 'work'
         self.work.mkdir()
         subprocess.run(['git', 'init', '-q', self.work], check=True)
@@ -40,7 +43,7 @@ class Harness(unittest.TestCase):
                         CODEX_TASK_BINARY=str(ROOT / 'tests/fake_server.py'), CODEX_HOME=str(self.base / 'codex-home'))
 
     def cli(self, *args, success=True):
-        p = subprocess.run([ROOT / 'codex_task.py', *with_task(args)], env=self.env,
+        p = subprocess.run([*CLI, *with_task(args)], env=self.env,
                            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
         self.assertEqual(p.returncode == 0, success, (p.stdout, p.stderr))
         return p.stdout
@@ -71,7 +74,11 @@ class RunnerTests(Harness):
         self.assertEqual(resources['mode'], 'fallback')
         self.assertIn(resources['path_mask']['status'], ('degraded', 'empty'))
         self.assertEqual(resources['path_mask']['effective'], [])
-        self.assertEqual(len(resources['affinity']), 1)
+        if hasattr(os, 'sched_setaffinity'):
+            self.assertEqual(len(resources['affinity']), 1)
+        else:
+            self.assertIsNone(resources['affinity'])
+            self.assertEqual(resources['cpu_policy'], 'none')
         self.assertGreaterEqual(resources['nice'], 12)
         self.assertIn('user manager unavailable', self.cli('report', run))
         self.env['CODEX_TASK_CPU_PERCENT'] = '0'
@@ -219,7 +226,7 @@ class RunnerTests(Harness):
         self.wait(parent)
         message = self.base / 'review'
         message.write_text('hold child')
-        proc = subprocess.Popen([ROOT / 'codex_task.py', 'send', parent, '--message-file', message,
+        proc = subprocess.Popen([*CLI, 'send', parent, '--message-file', message,
                                  '--watch', '--cursor', 'review'], env=self.env, stdout=subprocess.PIPE)
         try:
             self.assertTrue(select.select([proc.stdout], [], [], 10)[0], 'waiting for live receipt')
@@ -331,7 +338,7 @@ class RunnerTests(Harness):
         self.env['PATH'] = str(self.base) + os.pathsep + self.env['PATH']
         prompt = self.base / 'prompt'
         prompt.write_text('instant readonly')
-        proc = subprocess.run([ROOT / 'codex_task.py', *with_task(['start', '--readonly', '--cwd', self.work,
+        proc = subprocess.run([*CLI, *with_task(['start', '--readonly', '--cwd', self.work,
                                '--prompt-file', prompt])], env=self.env, capture_output=True, text=True,
                               check=True, timeout=10)
         receipt = json.loads(proc.stdout)
@@ -378,7 +385,7 @@ class RunnerTests(Harness):
         file.write_text('hold')
         run = Path(json.loads(self.cli('start', '--task', 'busy', '--new', '--cwd', self.work,
                                        '--prompt-file', file))['run'])
-        p = subprocess.run([ROOT / 'codex_task.py', 'start', '--task', 'busy', '--cwd', self.work, '--prompt-file',
+        p = subprocess.run([*CLI, 'start', '--task', 'busy', '--cwd', self.work, '--prompt-file',
                             file, '--allow-concurrent'], env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('task busy is busy', p.stderr)
@@ -432,7 +439,7 @@ class RunnerTests(Harness):
         subdir.mkdir()
         file = self.base / 'prompt'
         file.write_text('hold')
-        procs = [subprocess.Popen([ROOT / 'codex_task.py', *with_task(['start', '--cwd', cwd, '--prompt-file', file,
+        procs = [subprocess.Popen([*CLI, *with_task(['start', '--cwd', cwd, '--prompt-file', file,
                                    '--label', 'race'])],
                                   env=self.env, stdout=subprocess.PIPE, text=True) for cwd in (subdir, self.work)]
         results = [json.loads(p.communicate(timeout=10)[0]) for p in procs]
@@ -466,7 +473,7 @@ class RunnerTests(Harness):
                                                         pid_start_ticks=-1, label='dead')))
         file = self.base / 'prompt'
         file.write_text('instant finish')
-        p = subprocess.run([ROOT / 'codex_task.py', *with_task(['start', '--readonly', '--cwd', plain,
+        p = subprocess.run([*CLI, *with_task(['start', '--readonly', '--cwd', plain,
                             '--prompt-file', file])], env=self.env, capture_output=True, text=True, check=True)
         self.assertIn('ignored dead writers: dead', p.stderr)
         run = Path(json.loads(p.stdout)['run'])

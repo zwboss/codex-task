@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 
+import conftest  # noqa: F401
 import codex_task
 from types import SimpleNamespace
 

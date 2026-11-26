@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import conftest  # noqa: F401
 from task_audit import summarize
 from task_report import review_groups
 from task_shell import analyze

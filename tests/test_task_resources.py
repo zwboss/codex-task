@@ -1,11 +1,14 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import conftest  # noqa: F401
+from task_io import process_cmdline, process_state
 from task_resources import MemoryPressure, cpu_properties, mask_paths, observe, usage
 
 
@@ -13,7 +16,7 @@ class ResourceTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.unit = self.base / 'example.service'
         self.unit.mkdir()
 
@@ -61,7 +64,9 @@ class ResourceTests(unittest.TestCase):
         (self.unit / 'cpu.weight').write_text('20')
         with patch('task_resources.CGROUP_ROOT', self.base), patch(
             'task_resources.shutil.which', return_value=None
-        ), patch('task_resources.os.sched_setaffinity') as bind:
+        ), patch('task_resources.os.sched_setaffinity', create=True) as bind, patch(
+            'task_resources.os.sched_getaffinity', return_value={2}, create=True
+        ):
             observe(meta, membership)
             self.assertEqual(meta['cpu_policy'], 'quota-weight')
             self.assertEqual(meta['cpu_weight'], '20')
@@ -70,6 +75,58 @@ class ResourceTests(unittest.TestCase):
             observe(meta, membership)
             self.assertEqual(meta['cpu_policy'], 'affinity')
             bind.assert_called_once_with(0, [2])
+
+    def test_observe_fallback_without_cgroup_or_affinity(self):
+        missing_cgroup = self.base / 'no-such-cgroup'
+        meta = dict(
+            mode='fallback',
+            nice_requested=0,
+            cpu_policy='none',
+            affinity_requested=None,
+            path_mask=dict(status='degraded', requested=[], effective=[], detail='user manager unavailable'),
+        )
+        with patch('task_resources.os.setpriority') as setprio, patch(
+            'task_resources.os.getpriority', return_value=5
+        ):
+            observe(meta, missing_cgroup)
+        setprio.assert_called_once_with(os.PRIO_PROCESS, 0, 5)
+        self.assertEqual(meta['nice'], 5)
+        self.assertNotIn('cgroup', meta)
+
+    def test_process_state_and_cmdline_live_zombie_and_dead(self):
+        state, ticks = process_state(os.getpid())
+        self.assertNotIn(state, (b'Z', b'X'))
+        self.assertIsInstance(ticks, int)
+        argv = process_cmdline(os.getpid())
+        self.assertTrue(argv)
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        self.addCleanup(child.wait, timeout=5)
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        zstate, _ = process_state(child.pid)
+        self.assertEqual(zstate, b'Z')
+        child.wait(timeout=5)
+        with self.assertRaises((FileNotFoundError, ProcessLookupError)):
+            process_state(child.pid)
+
+    def test_darwin_temp_location_and_codex_binary_discovery(self):
+        import codex_task
+        from task_shell import location
+
+        with patch('task_shell.sys.platform', 'darwin'):
+            self.assertEqual(location('/private/tmp/a', '/work'), 'temp')
+            self.assertEqual(location('/private/var/tmp/a', '/work'), 'temp')
+        with patch('task_shell.sys.platform', 'linux'):
+            self.assertEqual(location('/private/tmp/a', '/work'), 'local-other')
+
+        fake_bin = self.base / 'bin'
+        fake_bin.mkdir()
+        codex_path = fake_bin / 'codex'
+        codex_path.write_text('#!/bin/sh\nexit 0\n')
+        codex_path.chmod(0o755)
+        with patch.dict(os.environ, {'HOME': str(self.base), 'PATH': str(fake_bin)}, clear=True):
+            self.assertEqual(codex_task._default_codex(), str(codex_path))
+        with patch.dict(os.environ, {'HOME': str(self.base), 'PATH': str(fake_bin), 'CODEX_TASK_BINARY': '/custom/codex'}, clear=True):
+            self.assertEqual(codex_task._default_codex(), '/custom/codex')
 
     def test_per_unit_usage_and_missing_fields(self):
         for name, value in [('memory.peak', '1000'), ('pids.peak', '42'), ('cpu.stat', 'usage_usec 2750000')]:

@@ -6,12 +6,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from test_runner import ROOT, Harness
+from test_runner import CLI, ROOT, Harness
 
 
 class LifecycleTests(Harness):
     def run_cli(self, *args):
-        return subprocess.run([ROOT / 'codex_task.py', *map(str, args)], env=self.env, capture_output=True,
+        return subprocess.run([*CLI, *map(str, args)], env=self.env, capture_output=True,
                               text=True, timeout=15, stdin=subprocess.DEVNULL)
 
     def task_start(self, task, prompt, *flags):
@@ -73,7 +73,7 @@ class LifecycleTests(Harness):
         self.wait(self.task_start('race', 'instant seed', '--new'))
         file = self.base / 'hold'
         file.write_text('hold')
-        procs = [subprocess.Popen([ROOT / 'codex_task.py', 'start', '--task', 'race', '--cwd', self.work,
+        procs = [subprocess.Popen([*CLI, 'start', '--task', 'race', '--cwd', self.work,
                                    '--prompt-file', file, '--allow-concurrent'], env=self.env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
         outs = [p.communicate(timeout=15) + (p.returncode,) for p in procs]
@@ -225,11 +225,11 @@ class LifecycleTests(Harness):
         file.write_text('instant nested')
         for args in (['start', '--task', 'nested', '--new', '--cwd', self.work, '--prompt-file', file],
                      ['send', 'some-run', 'x'], ['sweep', '--apply'], ['close', 'x']):
-            p = subprocess.run([ROOT / 'codex_task.py', *map(str, args)], env=env, capture_output=True, text=True,
+            p = subprocess.run([*CLI, *map(str, args)], env=env, capture_output=True, text=True,
                                timeout=15, stdin=subprocess.DEVNULL)
             self.assertNotEqual(p.returncode, 0, args)
             self.assertIn('Codex 任务内部', p.stderr)
-        self.assertEqual(subprocess.run([ROOT / 'codex_task.py', 'tasks'], env=env, capture_output=True,
+        self.assertEqual(subprocess.run([*CLI, 'tasks'], env=env, capture_output=True,
                                         timeout=15).returncode, 0)  # read-only commands still work
         p = subprocess.run([ROOT / 'git-guard/claude', '-p', 'hi'], capture_output=True, text=True,
                            env=dict(os.environ, CODEX_TASK_BLOCK_CLAUDE='1'))

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import conftest  # noqa: F401
 from task_audit import audit_data, changed_paths, command_rules, new_commits, snapshot
 from task_server import save
 from task_shell import analyze, tokens

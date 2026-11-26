@@ -1,15 +1,16 @@
-"""Read-only milestone stream for codex-task runs on Linux."""
+"""Read-only milestone stream for codex-task runs on Linux and macOS."""
 import heapq
 import json
 import os
 import shlex
+import shutil
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from task_io import load, process_state
+from task_io import load, process_cmdline, process_state
 
 POLL_SECONDS = 0.25
 CHILD_GRACE = 2.0
@@ -289,7 +290,7 @@ def worker_gone(meta):
         # wrapper shell. A recycled PID may belong to another live process.
         cmd = meta.get('cmd') or []
         if len(cmd) > 1 and meta.get('run'):
-            argv = Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+            argv = process_cmdline(pid)
             if cmd[1] == 'app-server':
                 return argv[-2:] != [b'_worker', os.fsencode(meta['run'])]
             if cmd[1] == 'exec':
@@ -319,7 +320,7 @@ def terminal(run, meta):
         return code, status, detail(meta.get('reason') or status)
     if worker_gone(meta):
         resources = meta.get('resources', {})
-        if resources.get('mode') == 'systemd':
+        if resources.get('mode') == 'systemd' and resources.get('unit') and shutil.which('systemctl'):
             # ExecStopPost may still be publishing the OOM/signal receipt.
             import subprocess
             state = subprocess.run(['systemctl', '--user', 'is-active', resources['unit']],

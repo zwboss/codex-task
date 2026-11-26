@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 
+import conftest  # noqa: F401
 from task_audit import audit_data
 from task_report import finding_tier, review_groups
 from task_shell import analyze

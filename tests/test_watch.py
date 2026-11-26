@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import conftest  # noqa: F401
 import task_watch
 from task_server import save
 
@@ -53,7 +54,7 @@ class WatchTests(unittest.TestCase):
                 stream.write(record(obj))
 
     def cli(self, *args, rc=0):
-        result = subprocess.run([ROOT / 'codex_task.py', 'watch', self.run.name, *args],
+        result = subprocess.run([sys.executable, ROOT / 'codex_task.py', 'watch', self.run.name, *args],
                                 env=self.env, capture_output=True, text=True, timeout=7)
         self.assertEqual(result.returncode, rc, result)
         lines = result.stdout.splitlines()
@@ -112,7 +113,7 @@ class WatchTests(unittest.TestCase):
         stamp = time.time() - 90
         self.events(dict(event('turn/started', turn=dict(id='t')), _recorded_unix=stamp))
         save(self.run / 'meta.json', dict(self.meta, started_unix=stamp-10))
-        info = json.loads(subprocess.check_output([ROOT / 'codex_task.py', 'progress', self.run],
+        info = json.loads(subprocess.check_output([sys.executable, ROOT / 'codex_task.py', 'progress', self.run],
                                                   env=self.env, text=True))
         self.assertGreaterEqual(info['seconds_since_last_event'], 89)
         self.assertEqual(info['last_event_type'], 'turn/started')
@@ -193,7 +194,7 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), 0)
 
     def start_watcher(self, *options):
-        proc = subprocess.Popen([ROOT / 'codex_task.py', 'watch', self.run.name, *options],
+        proc = subprocess.Popen([sys.executable, ROOT / 'codex_task.py', 'watch', self.run.name, *options],
                                 env=self.env, stdout=subprocess.PIPE, bufsize=0)
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait, timeout=5)

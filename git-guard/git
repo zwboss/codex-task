@@ -28,7 +28,7 @@ if [ "$sub" = commit ] || [ "$sub" = push ]; then
       # Ask git: the repo's .git may be a directory or a gitfile pointing elsewhere.
       pcommon=$("$real" -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
       if [ "$common" = "$(cd "$pcommon" && pwd -P)" ]; then
-        echo "git-guard: Codex 不提交、不推送交易仓库（$root）。请保留改动，由 Claude 审查后提交。" >&2
+        echo "git-guard: Codex 不提交、不推送交易仓库（${root}）。请保留改动，由 Claude 审查后提交。" >&2
         exit 1
       fi
     done

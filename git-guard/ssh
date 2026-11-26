@@ -12,7 +12,7 @@ if [ -n "${CODEX_TASK_BLOCKED_SSH:-}" ]; then
     for pattern in "${blocked[@]}"; do
       # shellcheck disable=SC2053
       if [[ $host == $pattern ]]; then
-        echo "codex-task: 这台主机不允许 Codex 连接（$a，策略 blocked_ssh_hosts）。把需要的操作写进最终报告。" >&2
+        echo "codex-task: 这台主机不允许 Codex 连接（${a}，策略 blocked_ssh_hosts）。把需要的操作写进最终报告。" >&2
         exit 1
       fi
     done

@@ -73,7 +73,7 @@ worker 的 PATH 最前面是 `git-guard/`，里面的 `git`、`ssh`、`claude` �
 
 worker 在退出前读取自己单元的 memory.peak、memory.swap.peak、pids.peak、cpu.stat usage_usec。异常退出由 ExecStopPost 采样。摘要和完整版都显示峰值、CPU 秒及平均占用核数（CPU 秒除以自启动计时以来的墙钟秒数）。旧记录、内核缺少的计数或共享 cgroup 的 fallback 显示未知。worker 每 250 毫秒检查内存，达到 memory.max 的 80%、90% 各记录一次里程碑，memory.events 的 high、max 累计值增加时也记录增量。每条都带当前量、内核峰值与上限，watch 离线时同样记入事件。瞬时峰值可能在回落后才被观察到。
 
-用户 manager 不可连接时，worker 以新会话继承调用方 cgroup、降低 nice 优先级并收窄亲和范围。报告会标记 fallback。这种模式的存活期和内存约束取决于调用方。可连接的 manager 拒绝单元配置时，启动会返回错误。
+用户 manager 不可连接时，worker 以新会话继承调用方 cgroup、降低 nice 优先级并收窄亲和范围（在不支持 CPU 亲和和 cgroup 的 macOS 上仅降低 nice 优先级，且 `cpu_policy=none`）。报告会标记 fallback。这种模式的存活期和内存约束取决于调用方。可连接的 manager 拒绝单元配置时，启动会返回错误。进程存活、僵尸态与 PID 复用校验在 Linux 读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`，在 macOS 通过 `libproc` (`proc_pidinfo`) 与 `sysctl` (`KERN_PROCARGS2`) 完成。
 
 worker 与 app-server 使用同一份环境白名单。systemd 从匿名凭据文件读取后用该环境执行 worker；fallback 在创建子进程时使用同一规则。保留用户、PATH、临时目录、标准语言区域、时区、XDG 路径、D-Bus、SSH agent、WSL 互操作和显示、HTTP(S)/ALL/NO 代理（大小写）、CA 证书配置，以及 CODEX_HOME、CODEX_SQLITE_HOME、OPENAI_API_KEY、OPENAI_BASE_URL 和本工具的运行与资源设置。完整键名见 task_resources.py 的 WORKER_ENV。Claude 会话、调用方线程 ID、GitHub/Anthropic 等调用方令牌及未列出的变量均剔除。调用方与用户 manager 各自的环境不变。
 

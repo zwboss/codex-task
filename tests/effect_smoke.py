@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -106,9 +107,10 @@ rm -- '{probe}'
             if run and not (run / 'exit_code').exists():
                 cli('stop', run)
                 cli('wait', run, '--timeout', '30')
-            subprocess.run(
-                ['systemctl', '--user', 'stop', unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
+            if shutil.which('systemctl'):
+                subprocess.run(
+                    ['systemctl', '--user', 'stop', unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
 
 
 if __name__ == '__main__':

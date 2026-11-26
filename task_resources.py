@@ -182,23 +182,53 @@ def mask_properties(paths):
 def observe_mask(mask):
     if mask['status'] != 'pending':
         return
+    mountinfo = Path('/proc/self/mountinfo')
+    if not mountinfo.exists():
+        mask['effective'] = []
+        mask['status'] = 'degraded'
+        mask['detail'] = 'procfs mountinfo unavailable'
+        return
     # Verify mount points as well as access. An absent or ordinarily unreadable
     # file alone does not establish that the manager installed the mount.
     def mount_field(path):
         return path.replace('\\', r'\134').replace(' ', r'\040').replace('\t', r'\011').replace('\n', r'\012')
-    mounts = {line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()}
+    mounts = {line.split()[4] for line in mountinfo.read_text().splitlines()}
     mask['effective'] = [p for p in mask['requested'] if mount_field(p) in mounts and not os.access(p, os.R_OK)]
     mask['status'] = 'active' if mask['requested'] == mask['effective'] else 'degraded'
     if mask['status'] == 'degraded':
         mask['detail'] = 'worker could not verify every requested mount'
 
 
+def available_cpus():
+    if hasattr(os, 'sched_getaffinity'):
+        return sorted(os.sched_getaffinity(0))
+    return list(range(os.cpu_count() or 1))
+
+
+def physical_memory_bytes():
+    try:
+        pages = os.sysconf('SC_PHYS_PAGES')
+        page_size = os.sysconf('SC_PAGE_SIZE')
+        if pages > 0 and page_size > 0:
+            return pages * page_size
+    except (OSError, ValueError):
+        pass
+    if sys.platform == 'darwin':
+        import ctypes
+        libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        mem = ctypes.c_uint64(0)
+        size = ctypes.c_size_t(ctypes.sizeof(mem))
+        if libc.sysctlbyname(b'hw.memsize', ctypes.byref(mem), ctypes.byref(size), None, 0) == 0 and mem.value > 0:
+            return int(mem.value)
+    return 4 * 2**30
+
+
 def launch_worker(run, meta, cli):
-    cpus = sorted(os.sched_getaffinity(0))
+    cpus = available_cpus()
     default_cores = max(1, round(len(cpus) / 3))
     quota = setting('CPU_PERCENT', default_cores * 100, 1, 100 * (os.cpu_count() or 1))
     cpus = cpus[:math.ceil(quota / 100)]
-    ram = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    ram = physical_memory_bytes()
     memory = setting('MEMORY_MIB', max(1, round(ram / (2 * 2**30))) * 1024, 1, 2**31)
     nice = setting('NICE', 10, 0, 19)
     unit = f'codex-task-{run.name}.service'
@@ -208,11 +238,16 @@ def launch_worker(run, meta, cli):
                                capture_output=True, text=True)
         if reply.returncode == 0 and reply.stdout.strip().startswith('/'):
             manager = CGROUP_ROOT / reply.stdout.strip().lstrip('/')
-    cpu_mode, cpu_limits = cpu_properties(manager, quota, cpus)
+    has_affinity = hasattr(os, 'sched_setaffinity')
+    if manager or has_affinity:
+        cpu_mode, cpu_limits = cpu_properties(manager, quota, cpus)
+    else:
+        cpu_mode, cpu_limits = 'none', []
     slice_name = os.environ.get('CODEX_TASK_SLICE', 'codex-task.slice')
     resources = dict(mode='systemd' if manager else 'fallback', unit=unit if manager else None,
                      cpu_percent_requested=quota, memory_mib_requested=memory, nice_requested=nice,
-                     cpu_policy=cpu_mode, fallback_affinity=cpus, start_monotonic=time.monotonic(),
+                     cpu_policy=cpu_mode, fallback_affinity=cpus if has_affinity else None,
+                     start_monotonic=time.monotonic(),
                      affinity_requested=cpus if cpu_mode == 'affinity' else None)
     paths = mask_paths()
     properties_mask = mask_properties(paths) if manager else []
@@ -244,7 +279,10 @@ def launch_worker(run, meta, cli):
     log = run / 'codex.log'
     with log.open('ab') as out:
         if not manager:
-            resources['detail'] = 'user manager unavailable; worker inherits caller cgroup'
+            if has_affinity:
+                resources['detail'] = 'user manager unavailable; worker inherits caller cgroup'
+            else:
+                resources['detail'] = 'user manager unavailable; nice only (CPU affinity and cgroups unsupported on this OS)'
             save(run / 'meta.json', meta)
             return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                     start_new_session=True, env=worker_environment(os.environ))
@@ -276,11 +314,15 @@ def observe(resources, group_file=Path('/proc/self/cgroup')):
         observe_mask(resources['path_mask'])
     if resources['mode'] == 'fallback':
         os.setpriority(os.PRIO_PROCESS, 0, max(os.getpriority(os.PRIO_PROCESS, 0), resources['nice_requested']))
-        os.sched_setaffinity(0, resources['affinity_requested'])
+        if hasattr(os, 'sched_setaffinity') and resources.get('affinity_requested'):
+            os.sched_setaffinity(0, resources['affinity_requested'])
     if resources['mode'] == 'systemd' and shutil.which('ionice'):
         observed = subprocess.run(['ionice', '-p', str(os.getpid())], capture_output=True, text=True)
         resources['io_scheduling'] = observed.stdout.strip() or None
-    resources.update(nice=os.getpriority(os.PRIO_PROCESS, 0), affinity=sorted(os.sched_getaffinity(0)))
+    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None
+    resources.update(nice=os.getpriority(os.PRIO_PROCESS, 0), affinity=affinity)
+    if not group_file.exists():
+        return
     for line in group_file.read_text().splitlines():
         if line.startswith('0::'):
             group = line[3:]
@@ -294,8 +336,12 @@ def observe(resources, group_file=Path('/proc/self/cgroup')):
                     not resources['cpu_max'] or resources['cpu_max'].startswith('max ')
                     or resources.get('cpu_weight') != '20'):
                 # A nested slice may disable a controller delegated to the manager.
-                os.sched_setaffinity(0, resources['fallback_affinity'])
-                resources.update(cpu_policy='affinity', affinity=sorted(os.sched_getaffinity(0)))
+                if hasattr(os, 'sched_setaffinity') and resources.get('fallback_affinity'):
+                    os.sched_setaffinity(0, resources['fallback_affinity'])
+                    resources.update(
+                        cpu_policy='affinity',
+                        affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
+                    )
             if resources['cpu_max'] is None:
                 resources['cpu_limit_detail'] = 'cpu controller unavailable; inherited CPU affinity applies'
             break
@@ -310,10 +356,13 @@ class ServiceState:
         from task_watch import worker_gone
         if meta.get('pid') and not worker_gone(meta):
             return False
+        unit = meta.get('resources', {}).get('unit')
+        if not unit or not shutil.which('systemctl'):
+            return True
         if time.monotonic() < self.next_check:
             return False
         self.next_check = time.monotonic() + 1
-        result = subprocess.run(['systemctl', '--user', 'is-active', meta['resources']['unit']],
+        result = subprocess.run(['systemctl', '--user', 'is-active', unit],
                                 capture_output=True, text=True)
         return result.stdout.strip() in ('inactive', 'failed', 'unknown')
 
@@ -324,8 +373,9 @@ def finished(run):
         return
     meta = load(run / 'meta.json')
     resources = meta['resources']
-    group = next((s[3:] for s in Path('/proc/self/cgroup').read_text().splitlines()
-                  if s.startswith('0::')), None)
+    cgroup_file = Path('/proc/self/cgroup')
+    group = next((s[3:] for s in cgroup_file.read_text().splitlines()
+                  if s.startswith('0::')), None) if cgroup_file.exists() else None
     # Some managers put ExecStopPost in a .control subgroup of the unit.
     directory = unit_directory(resources)
     if directory is None and group:

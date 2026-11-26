@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 from collections import deque
 
 from task_policy import load as _load_policy
@@ -169,7 +170,12 @@ def location(path, root):
         return 'unknown'
     if inside(path, root):
         return 'project'
-    if inside(path, '/tmp') or inside(path, '/var/tmp') or inside(path, '/dev/shm'):
+    if (
+        inside(path, '/tmp')
+        or inside(path, '/var/tmp')
+        or inside(path, '/dev/shm')
+        or (sys.platform == 'darwin' and (inside(path, '/private/tmp') or inside(path, '/private/var/tmp')))
+    ):
         return 'temp'
     return 'local-other'
 

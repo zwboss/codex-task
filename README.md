@@ -4,9 +4,11 @@
 
 ## 环境要求
 
-- Linux（含 Windows 的 WSL）。用到 `/proc`；有用户级 systemd 时每个任务在独立的临时 service 里跑并限 CPU/内存，没有时退化为普通子进程。macOS 不支持。
-- Python 3.10+、git。
-- Codex CLI，已登录：`codex login`。默认路径 `~/.local/bin/codex`，别处用 `CODEX_TASK_BINARY` 指定。
+- Linux（含 Windows 的 WSL）或 macOS。
+  - Linux：使用 `/proc`；有用户级 systemd 时每个任务在独立临时 service 中运行，支持 CPU/内存/IO 限额与敏感路径挂载屏蔽，无 systemd 时退化为普通子进程（`nice` + CPU 亲和）。
+  - macOS：通过系统 `libproc`/`sysctl` 做进程存活、僵尸检测与 PID 复用识别；任务以独立会话子进程运行（降级为 `nice`，不提供 Linux systemd 的 cgroup 限额和挂载命名空间路径屏蔽）。
+- Python 3.10+、git（建议 2.31+）。
+- Codex CLI，已登录：`codex login`。按顺序查找 `CODEX_TASK_BINARY`、`~/.local/bin/codex`、`PATH` 中的 `codex`。
 
 ## 安装
 
@@ -88,5 +90,5 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 ## 测试
 
 ```bash
-python3 -m pytest -q tests      # 用临时目录和假 Codex 服务端，不调用真实模型
+python3 -m unittest discover -s tests -v   # 或 python3 -m pytest -q tests（用临时目录和假服务端，不调用真实模型）
 ```

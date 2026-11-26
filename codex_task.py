@@ -18,7 +18,21 @@ from pathlib import Path
 
 from task_io import atomic, load, locked, save
 
-CODEX = os.environ.get('CODEX_TASK_BINARY', os.path.expanduser('~/.local/bin/codex'))
+def _default_codex():
+    if 'CODEX_TASK_BINARY' in os.environ:
+        return os.environ['CODEX_TASK_BINARY']
+    local = os.path.expanduser('~/.local/bin/codex')
+    if os.path.isfile(local) and os.access(local, os.X_OK):
+        return local
+    for directory in os.environ.get('PATH', '').split(os.pathsep):
+        if directory:
+            candidate = os.path.join(directory, 'codex')
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return local
+
+
+CODEX = _default_codex()
 RUNS = Path(os.environ.get('CODEX_TASK_RUNS', Path.home() / '.local/state/codex-task/runs')).resolve()
 DEFAULT_MODEL = 'gpt-6.2-sol'
 DEFAULT_EFFORT = 'high'

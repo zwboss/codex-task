@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import conftest  # noqa: F401
 from task_audit import audit_data
 from task_resources import worker_environment
 from task_report import summary

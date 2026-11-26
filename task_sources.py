@@ -2,6 +2,7 @@
 
 import os
 import stat
+import sys
 
 MAX_SOURCE = 128 * 1024
 
@@ -38,7 +39,13 @@ class Sources:
         if body is None and stdin and self.started:
             # Only longstanding regular local files, unchanged since launch.
             # Never consume a device, FIFO, procfs entry or symlink as audit input.
-            if os.path.realpath(path) != path or path.split('/', 2)[1] in ('proc', 'sys', 'dev'):
+            real = os.path.realpath(path)
+            darwin_system_link = (
+                sys.platform == 'darwin'
+                and real == '/private' + path
+                and path.startswith(('/tmp/', '/var/', '/etc/'))
+            )
+            if (real != path and not darwin_system_link) or path.split('/', 2)[1] in ('proc', 'sys', 'dev'):
                 return None
             try:
                 prior = os.stat(path, follow_symlinks=False)
