@@ -1,0 +1,37 @@
+#!/bin/bash
+# git wrapper placed first on the Codex worker's PATH. Codex may not commit or push the protected
+# trading repositories (Claude reviews and commits them). Everything else goes straight to real git.
+# Protected repos: CODEX_TASK_PROTECTED_REPOS (colon-separated repo roots, from the policy); empty: none.
+self_dir=$(cd "$(dirname "$0")" && pwd -P)
+real=$(PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$self_dir" | paste -sd: -) command -v git)
+[ -n "$real" ] || { echo "git-guard: real git not found" >&2; exit 127; }
+
+globals=()
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  a=${args[$i]}
+  case "$a" in
+    -C|-c|--git-dir|--work-tree|--namespace|--exec-path) globals+=("$a" "${args[$((i+1))]}"); i=$((i+2)) ;;
+    -*) globals+=("$a"); i=$((i+1)) ;;
+    *) break ;;
+  esac
+done
+sub=${args[$i]:-}
+
+if [ "$sub" = commit ] || [ "$sub" = push ]; then
+  common=$("$real" "${globals[@]}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  if [ -n "$common" ]; then
+    common=$(cd "$common" && pwd -P)
+    IFS=: read -r -a protected <<< "${CODEX_TASK_PROTECTED_REPOS:-}"
+    for root in "${protected[@]}"; do
+      # Ask git: the repo's .git may be a directory or a gitfile pointing elsewhere.
+      pcommon=$("$real" -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+      if [ "$common" = "$(cd "$pcommon" && pwd -P)" ]; then
+        echo "git-guard: Codex 不提交、不推送交易仓库（$root）。请保留改动，由 Claude 审查后提交。" >&2
+        exit 1
+      fi
+    done
+  fi
+fi
+exec "$real" "$@"

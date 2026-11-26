@@ -1,0 +1,92 @@
+# codex-task
+
+在后台跑 Codex 任务的命令行工具：一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
+
+## 环境要求
+
+- Linux（含 Windows 的 WSL）。用到 `/proc`；有用户级 systemd 时每个任务在独立的临时 service 里跑并限 CPU/内存，没有时退化为普通子进程。macOS 不支持。
+- Python 3.10+、git。
+- Codex CLI，已登录：`codex login`。默认路径 `~/.local/bin/codex`，别处用 `CODEX_TASK_BINARY` 指定。
+
+## 安装
+
+```bash
+git clone <本仓库地址> ~/.local/share/codex-task
+mkdir -p ~/.local/bin
+ln -s ~/.local/share/codex-task/codex_task.py ~/.local/bin/codex-task
+codex-task --help
+```
+
+## 用法
+
+```bash
+# 1. 写任务单（模板只是建议的结构）
+codex-task template > task.md        # 审查用：codex-task template --review
+
+# 2. 启动。第一次用 --new 建任务；--watch 会持续打印进展，直到结束
+codex-task start --task fix-login --new --cwd ~/code/myrepo --prompt-file task.md --watch
+
+# 3. 跟进（run 是启动时第一行 JSON 里的 "run"）
+codex-task progress "$run"           # 最近的命令、改动、消息
+codex-task send "$run" '顺便补一个测试'   # 运行中插话；结束后发送则续一轮
+codex-task wait "$run" --timeout 540
+codex-task report "$run"             # 摘要：结果、改动、需关注的命令；--full 看全部
+
+# 4. 同一任务的下一轮：不加 --new，自动接着上一个会话
+codex-task start --task fix-login --cwd ~/code/myrepo --prompt-file next.md
+
+# 5. 审查：每轮新开只读会话
+codex-task start --task fix-login --role review --readonly --cwd ~/code/myrepo --prompt-file review.md
+
+# 6. 收尾
+codex-task close fix-login           # 任务完成，归档它的全部会话
+codex-task tasks                     # 所有任务的状态
+codex-task sweep --apply             # 归档已结束的审查、已关闭的任务和闲置 24 小时以上的会话
+```
+
+几条基本规则（代码里强制）：
+- 每次 `start` 必须带 `--task 名字`；名字不存在要加 `--new`，已存在不能加 `--new`。
+- 同一任务同时只能有一个写运行，有运行中的就用 `send`。同一个 git 工作树同时也只接一个写运行；只读分析加 `--readonly` 可以并行。
+- 在 Codex 任务内部不能再启动或操控别的任务。
+- 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改。
+
+其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)。
+
+## 可选：策略文件
+
+不放策略文件时，除上面几条基本规则外什么都不限制。需要团队规矩时，写 `~/.config/codex-task/policy.json`（或用 `CODEX_TASK_POLICY` 指定路径），每项都可省略：
+
+```json
+{
+  "effort": "high",
+  "review_phrases": ["假设实现有错，专找反例"],
+  "confirm_phrase": "只审第二轮之后的修复点",
+  "review_rounds": 2,
+  "design_model": "astra",
+  "draft_markers": ["我的方案"],
+  "protected_repos": ["~/code/production-repo"],
+  "blocked_ssh_hosts": ["prod-*"],
+  "block_claude": true,
+  "masked_paths": ["~/.config/myapp/*.secret.json"],
+  "masked_ssh_identities_of": ["prod-root"],
+  "task_template": "~/.config/codex-task/task-template.md"
+}
+```
+
+| 键 | 作用 |
+|---|---|
+| `effort` | 只接受这个推理强度 |
+| `review_phrases` | 审查任务单必须包含的句子 |
+| `review_rounds`、`confirm_phrase` | 每个任务最多几轮审查；之后可再开一轮 `--confirm` 确认审（任务单需含 `confirm_phrase`） |
+| `design_model`、`draft_markers` | 用这个模型出方案时，任务单里不能出现这些词（防止把自己的草稿喂给独立方案） |
+| `protected_repos` | Codex 在这些仓库里不能 `git commit` / `git push` |
+| `blocked_ssh_hosts` | Codex 不能 ssh 到匹配的主机（shell 通配符） |
+| `block_claude` | Codex 不能调用 `claude` 命令 |
+| `masked_paths`、`masked_ssh_identities_of` | Codex 读不到这些文件、以及这些主机的 SSH 私钥（需要用户级 systemd） |
+| `task_template` | `codex-task template` 打印这份模板 |
+
+## 测试
+
+```bash
+python3 -m pytest -q tests      # 用临时目录和假 Codex 服务端，不调用真实模型
+```

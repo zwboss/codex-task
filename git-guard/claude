@@ -1,0 +1,11 @@
+#!/bin/bash
+# First on the Codex worker's PATH. With CODEX_TASK_BLOCK_CLAUDE=1 (policy block_claude) Codex may
+# not run the claude CLI; otherwise the real claude runs.
+if [ "${CODEX_TASK_BLOCK_CLAUDE:-}" = 1 ]; then
+  echo "codex-task: Codex 任务里不能调用 Claude Code（策略 block_claude）。需要审查或判断的地方写进最终报告。" >&2
+  exit 1
+fi
+self_dir=$(cd "$(dirname "$0")" && pwd -P)
+real=$(PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$self_dir" | paste -sd: -) command -v claude)
+[ -n "$real" ] || { echo "claude: command not found" >&2; exit 127; }
+exec "$real" "$@"

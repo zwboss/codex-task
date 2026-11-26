@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Run and steer background Codex tasks over a private app-server connection.
+
+start reads a prompt file. send accepts text or --message-file. Runs finish
+automatically after their last turn. Sending to a finished run creates a linked
+run on the same thread. wait is the blocking completion notification for callers.
+watch streams one flushed line per milestone for monitors.
+Defaults: gpt-6.2-sol, high effort, never approve interactively, full access.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from itertools import islice
+from pathlib import Path
+
+from task_io import atomic, load, locked, save
+
+CODEX = os.environ.get('CODEX_TASK_BINARY', os.path.expanduser('~/.local/bin/codex'))
+RUNS = Path(os.environ.get('CODEX_TASK_RUNS', Path.home() / '.local/state/codex-task/runs')).resolve()
+DEFAULT_MODEL = 'gpt-6.2-sol'
+DEFAULT_EFFORT = 'high'
+
+
+def known_runs():
+    for path in RUNS.glob('*/meta.json'):
+        try:
+            yield path.parent, load(path)
+        except FileNotFoundError:
+            continue
+
+
+def admit(run, meta):
+    import hashlib
+    from task_server import WorkspaceBusy
+    from task_audit import repo_root, snapshot
+    from task_watch import worker_gone
+
+    # The worker serializes check + publication of its own PID for this root.
+    # Competing pending workers only become owners after entering this section.
+    key = meta['repo_key']
+    gate = RUNS / '.repos' / hashlib.sha256(os.fsencode(key)).hexdigest()
+    gate.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with locked(gate):
+        conflicts, stale = [], []
+        for other, m in known_runs():
+            if other == run or (other / 'exit_code').exists() or m.get('admitted') is False:
+                continue
+            if not m.get('cwd') or m.get('readonly'):
+                continue
+            other_key = m.get('repo_key') or repo_root(m['cwd']) or os.path.realpath(m['cwd'])
+            if other_key != key:
+                continue
+            if worker_gone(m):
+                stale.append(other.name)
+            else:
+                conflicts.append(other.name)
+        meta['stale_writers'] = stale
+        if conflicts and not (meta['readonly'] or meta['allow_concurrent']):
+            raise WorkspaceBusy('workspace writer already active: ' + ', '.join(sorted(conflicts)))
+        meta['admitted'] = True
+        save(run / 'meta.json', meta)
+    before = snapshot(meta, RUNS)
+    if 'ignored_snapshot' in before:
+        meta['ignored_snapshot'] = {'before': before['ignored_snapshot']}
+        save(run / 'meta.json', meta)
+    save(run / 'before.json', before)
+
+
+def finish_snapshot(run, meta):
+    from task_audit import new_commits, snapshot
+
+    before = load(run / 'before.json')
+    after = snapshot(meta, RUNS)
+    if 'ignored_snapshot' in after:
+        meta['ignored_snapshot']['after'] = after['ignored_snapshot']
+    if meta['git']:
+        after['new_commits'] = new_commits(meta['repo_key'], before, after)
+    save(run / 'after.json', after)
+
+
+def run_dir(name):
+    p = Path(name)
+    if not p.is_absolute():
+        p = RUNS / name
+    if not (p / 'meta.json').is_file():
+        sys.exit(f'unknown run: {name}')
+    return p
+
+
+class LaunchFailed(SystemExit):
+    def __init__(self, meta):
+        super().__init__(2)
+        self.reason = meta.get('reason') or 'worker exited during startup'
+        self.status = 'rejected' if meta.get('status') == 'rejected' else 'failed'
+
+
+def request_with_watch(a):
+    if a.cursor and not a.watch:
+        sys.exit(f'--cursor on {a.cmd} requires --watch')
+    if not a.watch:
+        return a.request(a)
+
+    from contextlib import ExitStack
+    from task_watch import emit, open_stream, watch
+
+    with ExitStack() as stack:
+        stream = None
+
+        def prepare(run, *, from_start):
+            nonlocal stream
+            stream = stack.enter_context(open_stream(run, from_start=from_start, cursor=a.cursor))
+
+        try:
+            run = a.request(a, prepare=prepare)
+        except BrokenPipeError:
+            # The receiver detached while reading the receipt. Delivery may have succeeded.
+            sys.exit(1)
+        except (SystemExit, OSError, ValueError) as error:
+            if isinstance(error, LaunchFailed):
+                status, reason = error.status, error.reason  # launch already printed its receipt
+            else:
+                status, reason = 'failed', str(error)
+                receipt = (dict(run=None, started=False, reason=reason) if a.cmd == 'start'
+                           else dict(run=a.run, error=reason))
+                print(json.dumps(receipt), flush=True)
+            emit('end', reason, fields=f'exit_code=2 status={status} reason=', limit=400)
+            sys.exit(2)
+        rc = watch(run, prepared=stream)
+        if rc:
+            sys.exit(rc)
+        sys.exit(int((run / 'exit_code').read_text()))
+
+
+WORKER_REFUSED = {'start', 'send', 'stop', 'interrupt', 'close', 'sweep'}
+
+
+def a_cmd(argv):
+    return next((x for x in argv if not x.startswith('-')), '')
+
+
+def attest_command(a):
+    """Stable, versioned record of one run for the trading repo's commit-msg hook (schema v1)."""
+    import subprocess
+    run = run_dir(a.run)
+    meta = load(run / 'meta.json')
+    before = load(run / 'before.json') if (run / 'before.json').exists() else None
+    after = load(run / 'after.json') if (run / 'after.json').exists() else None
+    code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
+    common = None
+    if meta.get('git'):
+        p = subprocess.run(['git', '-C', meta['repo_key'], 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                           capture_output=True, text=True)
+        common = p.stdout.strip() if p.returncode == 0 else None
+    files = {k: v.get('sha256') for k, v in (after or {}).get('files', {}).items()}
+    tainted = None
+    if before is not None and after is not None:
+        old = {k: v.get('sha256') for k, v in before.get('files', {}).items()}
+        tainted = old != files or before.get('head') != after.get('head')
+    print(json.dumps(dict(
+        schema='codex-task-attest-v1', run=run.name, task=meta.get('task'), role=meta.get('role'),
+        confirm=bool(meta.get('confirm')), readonly=bool(meta.get('readonly')),
+        readonly_violation=meta.get('readonly_violation'), status=meta.get('status'),
+        exit_code=int(code) if code not in (None, '') else None, session_id=meta.get('session_id'),
+        repo=meta.get('repo_key'), git_common_dir=common, head=(after or {}).get('head'),
+        files=files, tainted=tainted, started_unix=meta.get('started_unix'), ended_unix=meta.get('ended_unix'),
+    ), ensure_ascii=False, indent=1))
+
+
+def start_run(a, *, prepare=None):
+    from task_lifecycle import check_name, plan_start, task_lock
+    from task_policy import load as load_policy
+
+    policy = load_policy()
+    if policy['effort'] and a.effort != policy['effort']:  # checked first, before anything is read or started
+        sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {a.effort}")
+    cwd = str(Path(a.cwd).resolve())
+    prompt = Path(a.prompt_file).read_bytes().decode('utf-8')
+    if not prompt.strip():
+        sys.exit('empty prompt')
+    name = check_name(a.task)
+    if a.role == 'review' and not a.readonly:
+        sys.exit('codex-task: --role review requires --readonly')
+    if policy['design_model'] and policy['design_model'] in a.model:
+        # An independent design sees only the user's words and background, never the caller's draft.
+        found = [w for w in policy['draft_markers'] if w in prompt]
+        if found:
+            sys.exit(f"codex-task: {policy['design_model']} 的方案任务单只放用户原话和必要背景，不放草稿或倾向；"
+                     f'任务单里出现了：{"、".join(found)}')
+    if a.confirm and a.role != 'review':
+        sys.exit('codex-task: --confirm requires --role review')
+    if a.role == 'review':
+        required = list(policy['review_phrases']) + ([policy['confirm_phrase']] if a.confirm and policy['confirm_phrase'] else [])
+        missing = [p for p in required if p not in prompt]
+        if missing:
+            sys.exit('codex-task: review brief must contain: ' + ' / '.join(missing) +
+                     ' (start from `codex-task template --review`)')
+    with task_lock(RUNS, name):
+        resume, parent, prefix = plan_start(RUNS, name, a.role, a.new, a.confirm, policy['review_rounds'])
+        return launch(cwd, prefix + prompt, resume, a.model, a.effort, parent, a.label or name, a.readonly,
+                      a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm)
+
+
+def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
+           task=None, role=None, confirm=False):
+    import hashlib
+    import subprocess
+    import uuid
+    from datetime import datetime
+    from task_resources import launch_worker, ServiceState
+    from task_audit import repo_root
+
+    run = RUNS / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+    run.mkdir(parents=True, mode=0o700)
+    (run / 'prompt.md').write_bytes(prompt.encode('utf-8'))
+    root = repo_root(cwd)
+    meta = dict(run=str(run), cwd=cwd, model=model, effort=effort, resumed_from=resume,
+                parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
+                task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                started_at=datetime.now().isoformat(timespec='seconds'),
+                started_unix=time.time(), git=bool(root), cmd=[CODEX, 'app-server', '--listen', 'stdio://'],
+                status='starting')
+    if readonly:
+        meta.update(readonly_audit_version=2, readonly_verdict='只读未证实', readonly_violation=None)
+    save(run / 'meta.json', meta)
+    log = run / 'codex.log'
+    log.touch()
+    service = ServiceState()
+    try:
+        if prepare:
+            prepare(run, from_start=True)
+        proc = launch_worker(run, meta, Path(__file__).resolve())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        meta.update(status='failed', reason=str(error), ended_unix=time.time())
+        save(run / 'meta.json', meta)
+        atomic(run / 'result.md', '')
+        atomic(run / 'exit_code', '1\n')
+        proc = None
+    echo_deadline = None
+    coverage_reported = False
+    while True:
+        meta = load(run / 'meta.json')
+        if readonly and not coverage_reported and 'ignored_snapshot' in meta:
+            coverage = meta['ignored_snapshot']['before']
+            if coverage['status'] == 'degraded':
+                print(f"只读启动预检 {run.name}：忽略文件快照已降级，{coverage['reason']}，"
+                      "忽略文件覆盖范围为空。", file=sys.stderr, flush=True)
+            coverage_reported = True
+        if meta.get('started') and not meta.get('prompt_mismatch'):
+            if echo_deadline is None:
+                echo_deadline = time.monotonic() + 120
+            if (not meta.get('input_observed') and not (run / 'exit_code').exists()
+                    and time.monotonic() < echo_deadline):
+                time.sleep(.05)
+                continue
+            mask = meta.get('resources', {}).get('path_mask', {})
+            if mask.get('status') == 'degraded':
+                print('敏感路径屏蔽已降级，详见 report 的 resources。', file=sys.stderr, flush=True)
+            if meta.get('stale_writers'):
+                print('ignored dead writers: ' + ', '.join(meta['stale_writers']), file=sys.stderr)
+            print(json.dumps(dict(run=str(run), started=True, session_id=meta['session_id'],
+                                  model=meta['reported_model'], effort=meta['reported_reasoning_effort'],
+                                  sandbox=meta['reported_sandbox'], parent_run=parent, label=label,
+                                  readonly=readonly, prompt_sha256=meta['prompt_sha256'],
+                                  first_user_message_sha256=meta.get('first_user_message_sha256'))), flush=True)
+            return run
+        if (run / 'exit_code').exists() or (proc.poll() is not None if proc else service.gone(meta)):
+            meta = load(run / 'meta.json')
+            with log.open('rb') as f:
+                f.seek(max(0, log.stat().st_size - 2000))
+                print(json.dumps(dict(run=str(run), started=False, reason=meta.get('reason'),
+                                      prompt_sha256=meta.get('prompt_sha256'),
+                                      first_user_message_sha256=meta.get('first_user_message_sha256'),
+                                      stale_writers=meta.get('stale_writers', []), log_tail=f.read().decode(errors='replace'))), flush=True)
+            raise LaunchFailed(meta)
+        time.sleep(0.08)
+
+
+def status(run, meta):
+    # Before 'rejected' existed, only this admission failure identified a lock refusal.
+    if (meta.get('admitted') is False and meta.get('status') == 'failed'
+            and str(meta.get('reason')).startswith('workspace writer already active: ')):
+        return 'rejected'
+    if 'status' in meta:
+        return meta['status']
+    if (run / 'exit_code').exists():
+        return 'done' if (run / 'exit_code').read_text().strip() == '0' else 'failed'
+    return 'running'
+
+
+def elapsed(meta):
+    return round(meta.get('ended_unix', time.time()) - meta['started_unix'], 1)
+
+
+def control(a, *, prepare=None):
+    import uuid
+
+    run = run_dir(a.run)
+    meta = load(run / 'meta.json')
+    mode = a.cmd
+    msg = None
+    if mode == 'send':
+        if (a.message is None) == (a.message_file is None):
+            sys.exit('provide either MESSAGE or --message-file')
+        msg = Path(a.message_file).read_text() if a.message_file else a.message
+        if not msg.strip():
+            sys.exit('empty message')
+        mode = a.mode
+    with locked(run):
+        if (run / 'exit_code').exists() or (run / 'closing').exists():
+            path = None
+        else:
+            if 'status' not in meta:
+                sys.exit('this active legacy run has no control channel')
+            if prepare:
+                # Capture the tail (or prior cursor) before the worker can process this send.
+                prepare(run, from_start=False)
+            path = run / f'control-{time.monotonic_ns():020}-{uuid.uuid4().hex}.json'
+            save(path, dict(mode=mode, message=msg))
+    if path is None:
+        if a.cmd != 'send':
+            sys.exit('run already finished')
+        deadline = time.monotonic() + 630
+        while not (run / 'exit_code').exists():
+            if time.monotonic() >= deadline:
+                sys.exit(f'run did not finish closing: {run}')
+            time.sleep(.1)
+        meta = load(run / 'meta.json')
+        if not meta.get('session_id'):
+            sys.exit('run has no session id')
+        from task_lifecycle import plan_send, task_lock
+        if not meta.get('task'):
+            return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
+                          meta.get('label'), meta.get('readonly', False), prepare=prepare)
+        with task_lock(RUNS, meta['task']):
+            plan_send(RUNS, meta)
+            return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
+                          meta.get('label'), meta.get('readonly', False), prepare=prepare,
+                          task=meta['task'], role=meta.get('role'))
+    ack = run / ('ack-' + path.name)
+    deadline = time.monotonic() + 120
+    while not ack.exists():
+        if time.monotonic() >= deadline:
+            sys.exit(f'control receipt timed out; check {ack} before retrying')
+        if (run / 'exit_code').exists() and not ack.exists():
+            sys.exit(f"control failed: {load(run / 'meta.json').get('reason')}")
+        time.sleep(.05)
+    result = load(ack)
+    if 'error' in result:
+        sys.exit(result['error'])
+    print(json.dumps(dict(run=str(run), **result)), flush=True)
+    return run
+
+
+def progress(a):
+    from task_audit import changed_paths, snapshot, records, PROGRESS_SKIP
+    from task_watch import last_activity
+
+    run = run_dir(a.run)
+    meta = load(run / 'meta.json')
+    commands, files = {}, set()
+    message, plan, usage = '', [], None
+    events = run / 'events.jsonl'
+    for obj in records(events, PROGRESS_SKIP):
+        p = obj.get('params', {})
+        if p.get('threadId') != meta.get('session_id'):
+            continue
+        method = obj.get('method')
+        item = p.get('item', {})
+        if method == 'turn/started':
+            message, plan = '', []
+        if method in ('item/started', 'item/completed'):
+            kind = item['type']
+            if kind == 'commandExecution':
+                commands[item['id']] = dict(command=item['command'], exit_code=item.get('exitCode'))
+            elif kind == 'fileChange':
+                files.update(c['path'] for c in item['changes'])
+            elif kind == 'agentMessage':
+                message = item.get('text', '')[-800:]
+        elif method == 'item/agentMessage/delta':
+            message = (message + p['delta'])[-800:]
+        elif method == 'turn/plan/updated':
+            plan = p['plan']
+        elif method == 'thread/tokenUsage/updated':
+            usage = p['tokenUsage']
+    changes = []
+    if (run / 'before.json').exists():
+        after = load(run / 'after.json') if (run / 'exit_code').exists() and (run / 'after.json').exists() else snapshot(meta, RUNS, timeout=None)
+        changes = changed_paths(load(run / 'before.json'), after)
+    event_type, event_time = last_activity(run, meta)
+    print(json.dumps(dict(status=status(run, meta), elapsed_seconds=elapsed(meta),
+                          last_event_type=event_type, last_event_unix=event_time,
+                          seconds_since_last_event=round(max(0, time.time() - event_time), 1) if event_time else None,
+                          session_id=meta.get('session_id'),
+                          commands=list(commands.values())[-a.last:] if a.last > 0 else [],
+                          event_files=sorted(files), workspace_changes=changes,
+                          agent_message=message, plan=plan, token_usage=usage), ensure_ascii=False, indent=1))
+
+
+def wait(a):
+    run = run_dir(a.run)
+    deadline = time.time() + a.timeout
+    while time.time() < deadline:
+        if (run / 'exit_code').exists():
+            break
+        time.sleep(min(.25, max(0, deadline - time.time())))
+    meta = json.loads((run / 'meta.json').read_text())
+    done = (run / 'exit_code').exists()
+    log = run / 'codex.log'
+    print(json.dumps(dict(run=str(run), done=done,
+                          exit_code=int((run / 'exit_code').read_text().strip() or -1) if done else None,
+                          elapsed_minutes=round(elapsed(meta) / 60, 1),
+                          progress=f"{status(run, meta)} | {elapsed(meta)}s | {meta.get('session_id', '-')}",
+                          log_bytes=log.stat().st_size if log.exists() else 0), indent=1))
+
+
+def continuations(run):
+    for path in sorted(run.parent.glob('*/meta.json')):
+        try:
+            parent = load(path).get('parent_run')
+        except (OSError, ValueError):
+            continue
+        if parent == run.name:
+            yield path.parent.name
+
+
+def report(a):
+    from task_audit import audit_data, changed_paths, git_bytes
+
+    run = run_dir(a.run)
+    meta = json.loads((run / 'meta.json').read_text())
+    done = (run / 'exit_code').exists()
+    data, before, after = audit_data(run, meta, RUNS)
+    if meta.get('ended_unix') or not done:
+        data['elapsed_seconds'] = elapsed(meta) if 'started_unix' in meta else None
+    elif meta.get('started_unix'):
+        data['elapsed_seconds'] = round((run / 'exit_code').stat().st_mtime - meta['started_unix'], 1)
+    if a.cmd == 'report' and not done and meta.get('resources'):
+        from task_resources import usage
+        meta['resources']['usage'] = usage(meta['resources'])
+    if a.cmd == 'report' and not a.full:
+        from task_report import summary
+        code = (run / 'exit_code').read_text().strip() if done else None
+        result = run / 'result.md'
+        print(summary(data, meta, before, after, status(run, meta), code, continuations(run),
+                      result.read_text() if result.exists() else '(no result.md)'))
+        return
+    if meta.get('readonly'):
+        print('!!! ' + data['readonly_verdict'] if data['readonly_violation'] else data['readonly_verdict'])
+        meta.update(readonly_verdict=data['readonly_verdict'], readonly_violation=data['readonly_violation'])
+    print('== audit')
+    print(json.dumps(data, ensure_ascii=False, indent=1))
+    if a.cmd == 'audit':
+        return
+    print('== run'); print(json.dumps({k: meta.get(k) for k in (
+        'run', 'cwd', 'session_id', 'reported_model', 'reported_reasoning_effort', 'reported_sandbox',
+        'resumed_from', 'parent_run', 'started_at', 'status', 'reason', 'label', 'readonly', 'readonly_verdict', 'readonly_violation',
+        'prompt_sha256', 'first_user_message_sha256')}, ensure_ascii=False, indent=1))
+    if 'resources' in meta:
+        print('== resources'); print(json.dumps(meta['resources'], ensure_ascii=False, indent=1))
+    for child in continuations(run):
+        print('continued by:', child)
+    print('done:', done, 'exit_code:', (run / 'exit_code').read_text().strip() if done else None)
+    print('\n== codex final message')
+    print((run / 'result.md').read_text() if (run / 'result.md').exists() else '(no result.md)')
+    if before and after:
+        changed = changed_paths(before, after)
+        print('\n== working-tree changes since the run started')
+        print('HEAD before', before['head'][:12], 'after', after['head'][:12],
+              '(moved!)' if before['head'] != after['head'] else '(unchanged)')
+        for p in changed:
+            b, f = before['files'].get(p), after['files'].get(p)
+            note = 'new' if b is None else 'reverted/removed' if f is None else 'content changed'
+            print(f'  {(f or b)["status"]} {p}  [{note}]')
+        if not changed:
+            print('  (none)')
+        tracked = [p for p in changed if after['files'].get(p, {}).get('status', '??') != '??']
+        if meta.get('git') and tracked and Path(meta['cwd']).is_dir():
+            print('\n== current diff stat (tracked files above)')
+            print(os.fsdecode(git_bytes(meta.get('repo_key') or meta['cwd'], 'diff', '--stat',
+                                        '--', *tracked, check=False, timeout=None)))
+    print('\nlog:', run / 'codex.log')
+
+
+def discover_runs(include_rejected=False):
+    for path in sorted(RUNS.glob('*/meta.json'), reverse=True):
+        try:
+            meta = load(path)
+        except (OSError, ValueError):
+            continue
+        # Admission is still undecided until the worker publishes its result.
+        if meta.get('admitted') is False and meta.get('status') == 'starting':
+            continue
+        run = path.parent
+        if include_rejected or status(run, meta) != 'rejected':
+            yield run, meta
+
+
+def list_runs(a):
+    for run, meta in reversed(list(islice(discover_runs(a.include_rejected), 15))):
+        done = (run / 'exit_code').exists()
+        print(run.name, meta.get('session_id', '-'), meta.get('reported_model', meta.get('model')),
+              status(run, meta), (run / 'exit_code').read_text().strip() if done else '',
+              'readonly' if meta.get('readonly') else 'write', 'task=' + (meta.get('task') or '-'),
+              'label=' + (meta.get('label') or '-'),
+              'parent=' + meta['parent_run'] if meta.get('parent_run') else '')
+
+
+def find_runs(a):
+    if a.running:
+        from task_watch import worker_gone
+
+    cwd = str(Path(a.cwd).resolve()) if a.cwd else None
+    matches = []
+    for run, meta in discover_runs():
+        if meta.get('label') != a.label or (cwd and meta.get('cwd') != cwd):
+            continue
+        if a.running and ((run / 'exit_code').exists() or worker_gone(meta) or meta.get('admitted') is False):
+            continue
+        matches.append((meta.get('started_unix', 0), run.name))
+    for _, name in sorted(matches, reverse=True):
+        print(name)
+
+
+def tasks_command(_):
+    from task_lifecycle import task_table
+    for name, r in task_table(RUNS):
+        print(name, r['state'], f"runs={r['runs']}", f"sessions={r['active_sessions']}+{r['archived_sessions']}archived",
+              time.strftime('%m-%d %H:%M', time.localtime(r['last'])))
+
+
+def close_command(a):
+    from task_lifecycle import check_name, close
+    for line in close(RUNS, CODEX, check_name(a.task)):
+        print(json.dumps(line, ensure_ascii=False))
+    print(f'closed {a.task}')
+
+
+def sweep_command(a):
+    from task_lifecycle import sweep
+    lines = sweep(RUNS, CODEX, a.apply, limit=a.limit)
+    for line in lines:
+        print(json.dumps(line, ensure_ascii=False))
+    print(f"{'applied' if a.apply else 'dry run'}: {len(lines)} session(s)")
+    if any(l['result'].startswith('failed') for l in lines):
+        sys.exit(1)
+
+
+def template(a):
+    from task_policy import load as load_policy
+    custom = load_policy()['task_template']
+    if custom and not getattr(a, 'review', False):
+        print(Path(custom).expanduser().read_text(), end='')
+        return
+    name = 'review.md' if getattr(a, 'review', False) else 'task.md'
+    print((Path(__file__).resolve().parent / 'templates' / name).read_text(), end='')
+
+
+def positive_minutes(value):
+    minutes = float(value)
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise argparse.ArgumentTypeError('must be a positive finite number')
+    return minutes
+
+
+def watch_command(args):
+    from task_watch import watch
+
+    run = RUNS / Path(args.run).expanduser()
+    sys.exit(watch(run, from_start=args.from_start, commands=args.commands, stall_minutes=args.stall_minutes,
+                   follow_children=args.follow_children, max_chars=args.max_chars, cursor=args.cursor))
+
+
+def positive_int(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError('must be at least 1')
+    return n
+
+
+def add_watch_options(parser):
+    from task_cursor import cursor_name
+    parser.add_argument('--watch', action='store_true', help='print the receipt, then stream milestones through completion')
+    parser.add_argument('--cursor', type=cursor_name, help='name the resumable --watch stream')
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # Monitors redirect stdout. argparse otherwise imports shutil (and its
+    # archive codecs) to discover the fallback width on every short query.
+    from functools import partial
+    width = 78 if not os.environ.get('COLUMNS') and not sys.stdout.isatty() else None
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=partial(
+        argparse.RawDescriptionHelpFormatter, width=width))
+    parser = partial(argparse.ArgumentParser, formatter_class=partial(argparse.HelpFormatter, width=width))
+    sub = ap.add_subparsers(dest='cmd', required=True, parser_class=parser)
+    # Only build the selected parser on the hot query path. Global help and
+    # unknown commands retain the complete command list.
+    commands = ('start', 'find', 'template', 'audit', 'wait', 'watch', 'report', 'list', 'progress', 'send', 'stop',
+                'interrupt', 'tasks', 'close', 'sweep')
+    selected = argv[0] if argv and argv[0] in commands else None
+    if selected is None or selected == 'start':
+        s = sub.add_parser('start', help='start a detached task from a prompt file')
+        s.add_argument('--cwd', required=True)
+        s.add_argument('--prompt-file', required=True)
+        s.add_argument('--task', required=True,
+                       help='task name; work runs of a task reuse one session (new session with a handoff when it is archived or over the context limit)')
+        s.add_argument('--new', action='store_true', help='create the task; required the first time, refused if it exists')
+        s.add_argument('--role', choices=('work', 'review'), default='work',
+                       help='review always gets a fresh session and is archived after it ends (needs --readonly)')
+        s.add_argument('--model', default=DEFAULT_MODEL)
+        s.add_argument('--effort', default=DEFAULT_EFFORT)
+        s.add_argument('--label', help='searchable task label, inherited by send continuations')
+        s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
+        s.add_argument('--confirm', action='store_true',
+                       help='the one extra review round, only for fixes made after the second round')
+        s.add_argument('--allow-concurrent', action='store_true', help='explicitly bypass workspace writer exclusion')
+        add_watch_options(s)
+        s.set_defaults(func=request_with_watch, request=start_run)
+    if selected is None or selected == 'find':
+        f = sub.add_parser('find', help='list matching run names, newest first')
+        f.add_argument('--label', required=True)
+        f.add_argument('--cwd', help='match this exact working directory')
+        f.add_argument('--running', action='store_true', help='only include active runs')
+        f.set_defaults(func=find_runs)
+    if selected is None or selected == 'template':
+        t = sub.add_parser('template', help='print the five-part trading task template (or --review)')
+        t.add_argument('--review', action='store_true', help='print the review brief template')
+        t.set_defaults(func=template)
+    if selected is None or selected == 'audit':
+        audit = sub.add_parser('audit', help='show external actions, Git state and read-only violations')
+        audit.add_argument('run')
+        audit.set_defaults(func=report)
+    if selected is None or selected == 'wait':
+        w = sub.add_parser('wait', help='wait for completion or timeout and print JSON'); w.add_argument('run'); w.add_argument('--timeout', type=int, default=540); w.set_defaults(func=wait)
+    if selected is None or selected == 'watch':
+        p = sub.add_parser('watch', help='stream milestones until the run ends',
+                           description='Print one flushed HH:MM milestone per line, starting at the current end.',
+                           epilog='The end line reports the run outcome. watch returns 0 for a recorded exit '
+                                  'and nonzero when it cannot verify the result.')
+        p.add_argument('run', metavar='RUN', help='run name or absolute directory')
+        p.add_argument('--max-chars', type=positive_int, default=400, metavar='N',
+                       help='limit event content to N characters; retain required fields (default: 400)')
+        from task_cursor import cursor_name
+        origin = p.add_mutually_exclusive_group()
+        origin.add_argument('--cursor', type=cursor_name, help='resume this named watch position; first attachment starts at current end')
+        origin.add_argument('--from-start', action='store_true', help='also replay earlier milestones and receipts')
+        p.add_argument('--commands', action='store_true', help='include failed commands and commands over 60 seconds')
+        p.add_argument('--follow-children', action='store_true',
+                       help='at each end, allow 2 seconds to find a linked child; replay the newest child from its start')
+        p.add_argument('--stall-minutes', type=positive_minutes, default=10,
+                       help='warn after each N minutes without events (default: 10)')
+        p.set_defaults(func=watch_command)
+    if selected is None or selected == 'report':
+        r = sub.add_parser('report', help='show the audit summary and final answer')
+        r.add_argument('run')
+        r.add_argument('--full', action='store_true', help='include complete audit JSON and run details')
+        r.set_defaults(func=report)
+    if selected is None or selected == 'list':
+        lister = sub.add_parser('list', help='list the last 15 runs')
+        lister.add_argument('--include-rejected', action='store_true', help='also show workspace lock refusals')
+        lister.set_defaults(func=list_runs)
+    if selected is None or selected == 'progress':
+        p = sub.add_parser('progress', help='show recent commands, changes, messages, plan and usage')
+        p.add_argument('run')
+        p.add_argument('-n', '--last', type=int, default=5, help='number of recent commands')
+        p.set_defaults(func=progress)
+    if selected is None or selected == 'send':
+        p = sub.add_parser('send', help='steer the active turn or resume a completed run')
+        p.add_argument('run')
+        p.add_argument('message', nargs='?')
+        p.add_argument('--message-file', help='read the message from a UTF-8 file')
+        g = p.add_mutually_exclusive_group()
+        g.add_argument('--queue', dest='mode', action='store_const', const='queue', help='start a turn after the current turn')
+        g.add_argument('--interrupt', dest='mode', action='store_const', const='replace', help='interrupt then start a new turn')
+        add_watch_options(p)
+        p.set_defaults(func=request_with_watch, request=control, mode='send')
+    if selected is None or selected in ('stop', 'interrupt'):
+        for op, help_text in [('stop', 'interrupt, discard the queue and close'), ('interrupt', 'interrupt the current turn')]:
+            p = sub.add_parser(op, help=help_text)
+            p.add_argument('run')
+            p.set_defaults(func=control)
+    if selected is None or selected == 'attest':
+        p = sub.add_parser('attest', help='print the stable review record (JSON) a commit hook checks')
+        p.add_argument('run')
+        p.set_defaults(func=attest_command)
+    if selected is None or selected == 'tasks':
+        sub.add_parser('tasks', help='list tasks with their sessions and state').set_defaults(func=tasks_command)
+    if selected is None or selected == 'close':
+        p = sub.add_parser('close', help='mark a task finished and archive all its sessions')
+        p.add_argument('task')
+        p.set_defaults(func=close_command)
+    if selected is None or selected == 'sweep':
+        p = sub.add_parser('sweep', help='archive finished review, closed and idle sessions (dry run unless --apply)')
+        p.add_argument('--apply', action='store_true', help='really archive; without it only print what would happen')
+        p.add_argument('--limit', type=int, help='stop after this many sessions (for a careful first pass)')
+        p.set_defaults(func=sweep_command)
+    if os.environ.get('CODEX_TASK_WORKER') and a_cmd(argv) in WORKER_REFUSED:
+        sys.exit('codex-task: 在 Codex 任务内部不能启动或操控任务（审查和后续轮次由 Claude 安排）。'
+                 '把需要的审查或后续工作写进最终报告。')
+    if argv[:1] == ['send']:
+        a = sub.choices['send'].parse_intermixed_args(argv[1:])
+        a.cmd = 'send'
+    else:
+        a = ap.parse_args(argv)
+    a.func(a)
+
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '_worker':
+        from task_server import worker
+        worker(Path(sys.argv[2]), admit, finish_snapshot)
+    else:
+        main()

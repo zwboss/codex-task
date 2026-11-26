@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Single-threaded JSONL peer. Tests release a held turn by creating a file."""
+import json
+import os
+import queue
+import threading
+import time
+import sys
+from pathlib import Path
+
+thread = f'fake-thread-{os.getpid()}'
+home = Path(os.environ['CODEX_HOME']) if os.environ.get('CODEX_HOME') else None
+if sys.argv[1:2] == ['archive']:
+    # Like `codex archive`: move the rollout file into archived_sessions.
+    for rollout in (home / 'sessions').glob(f'**/*{sys.argv[2]}*'):
+        (home / 'archived_sessions').mkdir(parents=True, exist_ok=True)
+        rollout.rename(home / 'archived_sessions' / rollout.name)
+        sys.exit(0)
+    print('no such session', file=sys.stderr)
+    sys.exit(1)
+turn_number = 0
+active = None
+message = ''
+
+
+def emit(**obj):
+    print(json.dumps(obj), flush=True)
+
+
+def event(method, **params):
+    emit(method=method, params=dict(threadId=thread, **params))
+
+
+def item(kind, **fields):
+    event('item/completed', turnId=active, item=dict(type=kind, **fields))
+
+
+def finish(status):
+    global active
+    item('agentMessage', id='answer', text=message)
+    event('turn/completed', turn=dict(id=active, status=status))
+    active = None
+
+
+incoming = queue.Queue()
+
+
+def read_input():
+    for line in sys.stdin:
+        incoming.put(line)
+    incoming.put(None)
+
+
+threading.Thread(target=read_input, daemon=True).start()
+while True:
+    if active and message == 'oom test' and Path('allocate').exists():
+        # The parent verifies both cgroup limits before creating this file.
+        allocation = bytearray(256 * 1024**2)
+        raise AssertionError('expected allocation to exceed the verified cgroup limits')
+    if active and Path('release').exists():
+        Path('release').unlink()
+        finish('completed')
+    try:
+        raw = incoming.get(timeout=.02)
+    except queue.Empty:
+        continue
+    if not raw:
+        break
+    req = json.loads(raw)
+    with open('wire', 'a') as f:
+        f.write(raw)
+    method = req.get('method')
+    p = req.get('params', {})
+    if 'id' not in req or not method:
+        continue
+    result = {}
+    if method.startswith('thread/'):
+        if Path('fail-start').exists():
+            print('fake startup failure', file=sys.stderr, flush=True)
+            sys.exit(3)
+        assert p['approvalPolicy'] == 'never' and p['sandbox'] == 'danger-full-access'
+        if method == 'thread/resume':
+            thread = p['threadId']
+        elif home:
+            (home / 'sessions/2026/01/01').mkdir(parents=True, exist_ok=True)
+            (home / f'sessions/2026/01/01/rollout-2026-01-01T00-00-00-{thread}.jsonl').write_text('{}\n')
+        result = dict(thread=dict(id=thread), model=p['model'], approvalPolicy=p['approvalPolicy'],
+                      sandbox=dict(type='dangerFullAccess'), reasoningEffort=p['config']['model_reasoning_effort'])
+    if method == 'turn/start':
+        assert active is None and p['threadId'] == thread
+        turn_number += 1
+        active = f'turn-{turn_number}'
+        message = p['input'][0]['text']
+        result = dict(turn=dict(id=active))
+    if method in ('turn/steer', 'turn/interrupt') and Path('reject-control').exists():
+        emit(id=req['id'], error={'message': 'control explicitly rejected'})
+        continue
+    if method == 'turn/steer':
+        assert p['expectedTurnId'] == active
+        message = p['input'][0]['text']
+        result = dict(turnId=active)
+    emit(id=req['id'], result=result)
+    if method == 'turn/start':
+        event('turn/started', turn=dict(id=active))
+        if message == 'delayed echo':
+            time.sleep(2.2)
+        if not message.startswith('noecho'):
+            text = 'wrong' if message == 'mismatch' else message
+            item('userMessage', content=[dict(type='text', text=text)], id='input')
+        item('commandExecution', command='pwd', exitCode=0, id=active)
+        item('fileChange', id='edit', changes=[dict(path='created')])
+        item('agentMessage', id='commentary', text='working')
+        event('turn/plan/updated', turnId=active, plan=[dict(step='edit', status='inProgress')])
+        event('thread/tokenUsage/updated', turnId=active, tokenUsage=dict(
+            total=dict(totalTokens=3), last=dict(inputTokens=600 if 'bigcontext' in message else 100),
+            modelContextWindow=1000))
+        emit(id='approval', method='item/commandExecution/requestApproval', params={})
+        Path('created').write_text('ok')
+        if message == 'crash':
+            os._exit(9)
+        if message == 'malformed':
+            print('invalid json', flush=True)
+        if message.split('# 本轮任务\n\n')[-1].startswith('instant'):  # skip a handoff prefix
+            finish('completed')
+    if method == 'turn/interrupt':
+        assert p['turnId'] == active
+        finish('interrupted')

@@ -1,0 +1,21 @@
+#!/bin/bash
+# First on the Codex worker's PATH. Refuses ssh to hosts matching CODEX_TASK_BLOCKED_SSH
+# (colon-separated shell globs, set from the policy's blocked_ssh_hosts); everything else,
+# e.g. git over ssh, goes straight to the real ssh.
+self_dir=$(cd "$(dirname "$0")" && pwd -P)
+real=$(PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$self_dir" | paste -sd: -) command -v ssh)
+[ -n "$real" ] || { echo "ssh-guard: real ssh not found" >&2; exit 127; }
+if [ -n "${CODEX_TASK_BLOCKED_SSH:-}" ]; then
+  IFS=: read -r -a blocked <<< "$CODEX_TASK_BLOCKED_SSH"
+  for a in "$@"; do
+    host=${a##*@}; host=${host#*ProxyJump=}
+    for pattern in "${blocked[@]}"; do
+      # shellcheck disable=SC2053
+      if [[ $host == $pattern ]]; then
+        echo "codex-task: 这台主机不允许 Codex 连接（$a，策略 blocked_ssh_hosts）。把需要的操作写进最终报告。" >&2
+        exit 1
+      fi
+    done
+  done
+fi
+exec "$real" "$@"

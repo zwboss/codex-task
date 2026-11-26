@@ -1,0 +1,22 @@
+{
+  "effort": "high",
+  "review_phrases": [
+    "假设实现有错，专找反例",
+    "按现实中会不会发生 × 影响多大排序"
+  ],
+  "confirm_phrase": "只审第二轮之后的修复点",
+  "review_rounds": 2,
+  "design_model": "astra",
+  "draft_markers": [
+    "我的方案",
+    "我的草稿",
+    "我倾向"
+  ],
+  "blocked_ssh_hosts": [
+    "prod*"
+  ],
+  "block_claude": true,
+  "root_hosts": [
+    "prod-root"
+  ]
+}

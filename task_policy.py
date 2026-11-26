@@ -1,0 +1,41 @@
+"""Optional house rules, read from a JSON file. Without the file codex-task applies none of them.
+
+File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is optional:
+
+  effort               only this --effort is accepted (e.g. "high")
+  review_phrases       sentences every --role review brief must contain
+  confirm_phrase       sentence a --confirm brief must also contain
+  review_rounds        at most this many review rounds per task; one --confirm round may follow
+  design_model         model name substring (e.g. "astra") whose briefs must not contain draft_markers
+  draft_markers        phrases that betray a draft in a design brief
+  protected_repos      repo roots the worker may not commit to or push from
+  blocked_ssh_hosts    ssh host patterns (shell globs) the worker may not reach
+  block_claude         true: the worker may not run the claude CLI
+  masked_paths         files the worker may not read (globs, ~ allowed)
+  masked_ssh_identities_of   ssh hosts whose IdentityFile keys are masked too
+  root_hosts           ssh host aliases that log in as root (the audit flags them as root login)
+  task_template        path of the brief template printed by `codex-task template`
+"""
+import json
+import os
+from pathlib import Path
+
+DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, design_model=None,
+                draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
+                masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None)
+
+
+def path():
+    return Path(os.environ.get('CODEX_TASK_POLICY') or Path.home() / '.config/codex-task/policy.json')
+
+
+def load():
+    policy = dict(DEFAULTS)
+    p = path()
+    if p.exists():
+        data = json.loads(p.read_text())
+        unknown = set(data) - set(DEFAULTS)
+        if unknown:
+            raise SystemExit(f'codex-task: unknown policy keys in {p}: {", ".join(sorted(unknown))}')
+        policy.update(data)
+    return policy

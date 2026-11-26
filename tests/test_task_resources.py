@@ -1,0 +1,111 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from task_resources import MemoryPressure, cpu_properties, mask_paths, observe, usage
+
+
+class ResourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.unit = self.base / 'example.service'
+        self.unit.mkdir()
+
+    def test_configured_mask_uses_effective_ssh_config_and_globs(self):
+        ssh = self.base / '.ssh'
+        ssh.mkdir()
+        (ssh / 'config').touch()
+        extra = self.base / 'space key'
+        extra.touch()
+        local = self.base / '.config/example-app'
+        local.mkdir(parents=True)
+        private = local / 'a.local.env'
+        private.touch()
+        added = self.base / 'added % file'
+        added.touch()
+        reply = subprocess.CompletedProcess([], 0, f'identityfile none\nidentityfile {extra}\n')
+        policy = self.base / 'policy.json'
+        policy.write_text(json.dumps(dict(masked_paths=['~/.config/example-app/*.local.env'],
+                                          masked_ssh_identities_of=['some-root-host'])))
+        env = dict(HOME=str(self.base), CODEX_TASK_POLICY=str(policy), CODEX_TASK_MASK_ADD=json.dumps([str(added)]),
+                   CODEX_TASK_MASK_REMOVE=json.dumps([str(private)]))
+        with patch.dict(os.environ, env), patch('task_resources.subprocess.run', return_value=reply):
+            self.assertEqual(mask_paths(), sorted(map(str, (extra, added))))
+            os.environ['CODEX_TASK_MASK_REMOVE'] = '[]'
+            self.assertIn(str(private), mask_paths())
+            os.environ['CODEX_TASK_MASK_ADD'] = '"relative"'
+            with self.assertRaises(ValueError):
+                mask_paths()
+
+    def test_cpu_delegation_controls_policy(self):
+        (self.base / 'cgroup.controllers').write_text('cpu memory pids')
+        cpus = [3, 4]
+        self.assertEqual(
+            cpu_properties(self.base, 650, cpus), ('quota-weight', ['CPUQuota=650%', 'CPUWeight=20'])
+        )
+        (self.base / 'cgroup.controllers').write_text('memory pids')
+        for parent in (self.base, None):
+            self.assertEqual(cpu_properties(parent, 650, cpus), ('affinity', ['CPUAffinity=3 4']))
+
+    def test_observed_quota_weight_and_unavailable_child_controller(self):
+        membership = self.base / 'membership'
+        membership.write_text('0::/example.service')
+        meta = dict(mode='systemd', unit=self.unit.name, cpu_policy='quota-weight', fallback_affinity=[2])
+        (self.unit / 'cpu.max').write_text('650000 100000')
+        (self.unit / 'cpu.weight').write_text('20')
+        with patch('task_resources.CGROUP_ROOT', self.base), patch(
+            'task_resources.shutil.which', return_value=None
+        ), patch('task_resources.os.sched_setaffinity') as bind:
+            observe(meta, membership)
+            self.assertEqual(meta['cpu_policy'], 'quota-weight')
+            self.assertEqual(meta['cpu_weight'], '20')
+            bind.assert_not_called()
+            (self.unit / 'cpu.max').unlink()
+            observe(meta, membership)
+            self.assertEqual(meta['cpu_policy'], 'affinity')
+            bind.assert_called_once_with(0, [2])
+
+    def test_per_unit_usage_and_missing_fields(self):
+        for name, value in [('memory.peak', '1000'), ('pids.peak', '42'), ('cpu.stat', 'usage_usec 2750000')]:
+            (self.unit / name).write_text(value)
+        meta = dict(mode='systemd', unit=self.unit.name, cgroup='/example.service', start_monotonic=10)
+        with patch('task_resources.CGROUP_ROOT', self.base), patch(
+            'task_resources.time.monotonic', return_value=15
+        ):
+            result = usage(meta)
+            self.assertEqual(result['cpu_seconds'], 2.75)
+            self.assertEqual(result['average_cores'], 0.55)
+            self.assertIsNone(result['swap_peak_bytes'])
+            self.assertEqual(result['memory_peak_bytes'], 1000)
+            self.assertEqual(result['pids_peak'], 42)
+            self.assertEqual(usage(dict(meta, mode='fallback')), {})
+            self.assertEqual(usage(dict(meta, cgroup='/shared.slice')), {})
+
+    def test_memory_thresholds_and_counter_deltas(self):
+        (self.unit / 'memory.max').write_text('100')
+        (self.unit / 'memory.events').write_text('high 0\nmax 0')
+        monitor = MemoryPressure(self.unit)
+
+        def sample(current, peak):
+            (self.unit / 'memory.current').write_text(str(current))
+            (self.unit / 'memory.peak').write_text(str(peak))
+            return monitor.sample()
+
+        self.assertEqual(sample(79, 79), [])
+        self.assertEqual(sample(77, 80), ['threshold=80% current_bytes=77 peak_bytes=80 limit_bytes=100'])
+        self.assertEqual(sample(81, 85), [])
+        (self.unit / 'memory.events').write_text('high 1\nmax 2')
+        results = sample(90, 99)
+        self.assertEqual(
+            [x.split(' current')[0] for x in results],
+            ['threshold=90%', 'memory.events.high=1 (+1)', 'memory.events.max=2 (+2)'],
+        )
+        self.assertFalse(sample(89, 99))
+        (self.unit / 'memory.events').write_text('high 4\nmax 2')
+        self.assertIn('high=4 (+3)', sample(79, 99)[0])

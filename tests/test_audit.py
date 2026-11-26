@@ -1,0 +1,242 @@
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from task_audit import audit_data, changed_paths, command_rules, new_commits, snapshot
+from task_server import save
+from task_shell import analyze, tokens
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.run = self.base / 'runs/test'
+        self.run.mkdir(parents=True)
+        self.repo = self.base / 'work'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', self.repo], check=True)
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@localhost')
+        self.git('config', 'commit.gpgsign', 'false')
+        self.meta = dict(git=True, cwd=str(self.repo), repo_key=str(self.repo), readonly=True)
+
+    def git(self, *args):
+        return subprocess.check_output(['git', '-C', self.repo, *args], text=True).strip()
+
+    def test_command_rules(self):
+        for cmd in ('ssh prod ls', 'scp a b:c', 'rsync a b', 'sudo systemctl restart tmp',
+                    'git -C /tmp commit -m x', 'git -C "path with spaces" commit -m x', 'git push', 'git tag v1', 'git reset --hard HEAD',
+                    'git checkout other', 'git switch -c b', 'git stash pop', 'rm -fr x', 'rm --recursive x',
+                    'mv a ../outside', 'mv -t ../outside a b', 'curl --request PATCH x', 'curl -d a x',
+                    'wget --post-file=x url', 'python -m pip install a', 'npm ci', 'uv pip install x'):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(command_rules(cmd, self.repo, self.repo))
+        for cmd in ('ls', 'git status', 'curl -s https://example.org', 'wget https://example.org'):
+            self.assertFalse(command_rules(cmd, self.repo, self.repo), cmd)
+
+    def test_frozen_git_deltas_commands_and_usage(self):
+        file = self.repo / 'tracked'
+        file.write_text('one')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'initial')
+        before = snapshot(self.meta, self.run.parent)
+        save(self.run / 'before.json', before)
+        self.git('switch', '-qc', 'other')
+        self.git('commit', '--allow-empty', '-qm', 'new')
+        commit = self.git('rev-parse', 'HEAD')
+        self.git('update-ref', 'refs/remotes/origin/main', commit)
+        file.write_text('two')
+        self.git('stash', 'push', '-qm', 'saved')
+        after = snapshot(self.meta, self.run.parent)
+        after['new_commits'] = new_commits(self.repo, before, after)
+        save(self.run / 'after.json', after)
+        (self.run / 'exit_code').write_text('0')
+        stamp = 1800000000
+        with (self.run / 'events.jsonl').open('w') as f:
+            def record(method, **p):
+                print(json.dumps(dict(method=method, params=p, _recorded_unix=stamp)), file=f)
+            for turn, used in [('1', 20), ('2', 33)]:
+                record('turn/started', turn=dict(id=turn))
+                record('thread/tokenUsage/updated', turnId=turn, tokenUsage=dict(total=dict(totalTokens=used)))
+            item = dict(type='commandExecution', command='git commit', id='x')
+            record('item/started', item=item)
+            record('item/completed', item=dict(item, exitCode=0))
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertTrue(data['readonly_violation'])
+        self.assertEqual(data['workspace_changes'], [])
+        self.assertIn(commit, data['new_commits'])
+        self.assertEqual(data['git']['branch'], dict(before='main', after='other'))
+        self.assertEqual(data['git']['origin']['after']['refs/remotes/origin/main'], commit)
+        self.assertTrue(data['git']['stash']['after'])
+        self.assertEqual(len(data['commands']), 1)
+        self.assertEqual(data['commands'][0]['exit_code'], 0)
+        self.assertTrue(data['commands'][0]['time'])
+        self.assertEqual(data['turns'], 2)
+        self.assertEqual(data['tokens'], dict(thread_total=33, run_total=33, last_turn=13))
+
+    def test_transient_commit_and_audit_only_queries(self):
+        self.git('commit', '--allow-empty', '-qm', 'base')
+        before = snapshot(self.meta, self.run.parent)
+        self.git('commit', '--allow-empty', '-qm', 'transient')
+        transient = self.git('rev-parse', 'HEAD')
+        self.git('reset', '-q', '--hard', 'HEAD^')
+        after = snapshot(self.meta, self.run.parent)
+        self.assertEqual(new_commits(self.repo, before, after), [transient])
+        save(self.run / 'before.json', after)
+        save(self.run / 'after.json', after)
+        (self.run / 'events.jsonl').write_text(json.dumps(dict(method='item/completed',
+            params=dict(item=dict(type='commandExecution', command='git stash list', exitCode=0)))) + '\n')
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertEqual(data['commands'][0]['rules'], ['git stash'])
+        self.assertFalse(data['readonly_violation'])
+
+    def test_readonly_verdict_uses_evidence_and_replays_legacy_records(self):
+        baseline = snapshot(self.meta, self.run.parent)
+        for phase in ('before', 'after'):
+            save(self.run / (phase + '.json'), baseline)
+        for command, rc, expected in [
+                ('git status', 0, '只读通过'),
+                ('ssh host', 0, '只读未证实'),
+                ('touch /outside', 1, '只读未证实'),
+                ('true || touch /outside', 0, '只读未证实'),
+                ('touch /outside', 0, '越界')]:
+            with self.subTest(command=command, rc=rc):
+                item = dict(type='commandExecution', command=command, exitCode=rc)
+                (self.run / 'events.jsonl').write_text(json.dumps(dict(
+                    method='item/completed', params=dict(item=item))) + '\n')
+                data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+                self.assertEqual(data['readonly_verdict'], expected)
+                self.assertIn('旧记录', data['limitations'][0])
+
+    def test_readonly_ignored_file_change(self):
+        (self.repo / '.gitignore').write_text('ignored\n')
+        save(self.run / 'before.json', snapshot(self.meta, self.run.parent))
+        (self.repo / 'ignored').write_text('changed')
+        save(self.run / 'after.json', snapshot(self.meta, self.run.parent))
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertTrue(data['readonly_violation'])
+        self.assertEqual(data['workspace_changes'], ['ignored'])
+
+    def test_timeout_on_either_endpoint_keeps_other_evidence(self):
+        (self.repo / '.gitignore').write_text('build/\n')
+        build = self.repo / 'build'
+        build.mkdir()
+        (build / 'ignored').touch()
+        full = snapshot(self.meta, self.run.parent)
+        self.assertEqual(full.pop('ignored_snapshot')['status'], 'complete')  # legacy baseline
+        with patch('task_audit.IGNORED_SECONDS', 0):
+            partial = snapshot(self.meta, self.run.parent, timeout=None)
+        self.assertEqual(partial['ignored_snapshot']['status'], 'degraded')
+        self.assertIn('秒预算', partial['ignored_snapshot']['reason'])
+        for before, after in ((full, partial), (partial, full)):
+            self.assertEqual(changed_paths(before, after), [])
+            save(self.run / 'before.json', before)
+            save(self.run / 'after.json', after)
+            data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+            self.assertIsNone(data['readonly_violation'])
+        (self.repo / 'outside-build').touch()
+        save(self.run / 'after.json', snapshot(self.meta, self.run.parent))
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertEqual(data['workspace_changes'], ['outside-build'])
+        self.assertTrue(data['readonly_violation'])
+        self.assertIn('未知', data['limitations'][-1])
+        # A finished historical run with only a baseline uses a dated live observation.
+        save(self.run / 'before.json', full)
+        (self.run / 'after.json').unlink()
+        (self.run / 'exit_code').write_text('0')
+        with patch('task_audit.IGNORED_SECONDS', 0):
+            data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertEqual(data['current_observation']['paths_since_baseline'], ['outside-build'])
+        self.assertEqual(data['ignored_snapshot']['current_observation']['status'], 'degraded')
+        self.assertIsNone(data['readonly_violation'])
+
+    def test_entry_budget_discards_partial_list_and_reports_unknown(self):
+        from codex_task import admit, finish_snapshot
+
+        (self.repo / '.gitignore').write_text('build/\n')
+        build = self.repo / 'build'
+        build.mkdir()
+        for i in range(32):
+            (build / str(i)).touch()
+        with patch('codex_task.RUNS', self.run.parent), patch('task_audit.IGNORED_ENTRIES', 8):
+            admit(self.run, self.meta)
+            meta = json.loads((self.run / 'meta.json').read_text())
+            coverage = meta['ignored_snapshot']['before']
+            self.assertEqual(coverage['entries_seen'], 9)
+            self.assertEqual(coverage['coverage'], 'none')
+            self.assertIn('8 条预算', coverage['reason'])
+            (build / '0').write_text('changed during run')
+            finish_snapshot(self.run, self.meta)
+        self.assertEqual(self.meta['ignored_snapshot']['after']['status'], 'degraded')
+        (self.run / 'exit_code').write_text('0')
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertEqual(data['workspace_changes'], [])
+        self.assertIsNone(data['readonly_violation'])
+        cli = Path(__file__).resolve().parents[1] / 'codex_task.py'
+        report = subprocess.check_output([cli, 'report', self.run], text=True)
+        self.assertIn('readonly_violation=unknown', report)
+        self.assertIn('忽略文件快照已降级', report)
+        self.assertIn('8 条预算', report)
+        self.assertIn('覆盖范围为空', report)
+
+    def test_write_runs_skip_ignored_snapshot(self):
+        with patch('task_audit.ignored_snapshot', side_effect=AssertionError):
+            self.assertNotIn('ignored_snapshot', snapshot(dict(self.meta, readonly=False), self.run.parent))
+
+    def test_legacy_evidence(self):
+        (self.run / 'codex.log').write_text("exec\n/bin/bash -lc 'git push' in /tmp\n")
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertIn('git push', data['commands'][0]['rules'])
+        self.assertTrue(data['limitations'])
+        self.assertIsNone(data['turns'])
+
+    def test_git_option_precedence_and_nested_commands(self):
+        examples = {
+            """git -C a'b c'"d e" --work-tree '/x y' --namespace=ns commit""": ['git commit'],
+            'git -C "git push" commit': ['git commit'],
+            'git -C "git push" status': [],
+            'git -c -C path switch branch': [],
+            'git --git-dir=/x --work-tree=/y checkout   -- file': ['git checkout paths'],
+            'git -C "unfinished; git tag -l': ['shell syntax'],
+            'git -C /one status && git -C /two show': [],
+            'rm file; echo -rf; curl host | echo -d; npm list && echo install': ['rm'],
+        }
+        for cmd, expected in examples.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(command_rules(cmd, self.repo, self.repo), expected)
+
+    def test_shell_words_preserve_quoted_destinations_and_wrappers(self):
+        for script in ("""mv a '' './x y'""", r'mv --target-directory="ab" c\ d',
+                       """bash -lc 'git'\\'' status'""", r'''sh -c 'x' y\#z''',
+                       'zsh -lc "git stash list"\n', '""a""'):
+            with self.subTest(script=script):
+                self.assertEqual([v for kind,v,_,_ in tokens(script) if kind=='word'],
+                                 shlex.split(script))
+        for script in ("'unfinished", '"unfinished', 'bad\\'):
+            self.assertIn('shell syntax', command_rules(script, self.repo, self.repo))
+
+    def test_full_audit_of_long_nested_commands_within_one_second(self):
+        # The real stalls were negative Git matches. Repeated ambiguous flags
+        # and tools also exercise failed matches before actions late in a script.
+        path = '/long-component' * 3000
+        negative = ('git -C ' + path + ' rev-parse HEAD; git ' + '-C ' * 6000 +
+                    'show HEAD; ' + 'curl wget rm npm ' * 5000)
+        script = ('/bin/bash -lc "python3 - <<\'PY\'\ntext = \'\'\'' + negative +
+                  '\'\'\'\nPY\ngit -C path\' with spaces\' commit -m done && ssh host true; rm -rf tmp"')
+        save(self.run / 'meta.json', self.meta)
+        with (self.run / 'events.jsonl').open('w') as f:
+            for cmd in (negative, script):
+                print(json.dumps(dict(method='item/completed', params=dict(
+                    item=dict(type='commandExecution', command=cmd, exitCode=0)))), file=f)
+        cli = Path(__file__).resolve().parents[1] / 'codex_task.py'
+        result = subprocess.run([cli, 'audit', self.run], env=dict(os.environ, CODEX_TASK_RUNS=str(self.run.parent)),
+                                capture_output=True, text=True, check=True, timeout=1)
+        audit = json.loads(result.stdout.split('== audit\n')[1])
+        self.assertEqual([(c['command'], c['rules']) for c in audit['commands']],
+                         [(script, ['git commit', 'python', 'recursive rm', 'ssh'])])
