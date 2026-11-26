@@ -273,10 +273,21 @@ class Server:
         m = self.meta
         sandbox = m.get('sandbox', 'danger-full-access')
         config = dict(model_reasoning_effort=m['effort'])
-        if sandbox == 'workspace-write':
+        params = dict(cwd=m['cwd'], model=m['model'], approvalPolicy='never', config=config)
+        if sandbox == 'workspace-write' and m.get('deny_read'):
+            # A permission profile can also make paths unreadable; it replaces the legacy sandbox settings.
+            config['default_permissions'] = 'codex_task'
+            config['permissions'] = dict(codex_task=dict(
+                extends=':workspace',
+                filesystem={path: 'deny' for path in m['deny_read']},
+                workspace_roots={root: True for root in m.get('writable_roots') or []},
+                network=dict(enabled=bool(m.get('network_access')))))
+        elif sandbox == 'workspace-write':
+            params['sandbox'] = sandbox
             config['sandbox_workspace_write'] = dict(writable_roots=m.get('writable_roots') or [],
                                                      network_access=bool(m.get('network_access')))
-        params = dict(cwd=m['cwd'], model=m['model'], approvalPolicy='never', sandbox=sandbox, config=config)
+        else:
+            params['sandbox'] = sandbox
         method = 'thread/start'
         if m['resumed_from']:
             method = 'thread/resume'

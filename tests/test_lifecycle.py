@@ -339,6 +339,22 @@ class LifecycleTests(Harness):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('sandbox differs', p.stdout)
 
+    def test_deny_read_uses_a_permission_profile(self):
+        ops = self.base / 'ops'
+        ops.mkdir()
+        policy = self.base / 'deny-policy.json'
+        policy.write_text(json.dumps(dict(sandbox='workspace-write', network_access=True, ops_root=str(ops),
+                                          deny_read=['~/.ssh', '/etc/secret'])))
+        self.env['CODEX_TASK_POLICY'] = str(policy)
+        run = self.task_start('dr', 'instant x', '--new', '--add-dir', ops / 'dr')
+        self.wait(run)
+        profile = json.loads((self.work / 'profile.json').read_text())
+        self.assertEqual(profile['extends'], ':workspace')
+        self.assertEqual(profile['filesystem'], {os.path.expanduser('~/.ssh'): 'deny', '/etc/secret': 'deny'})
+        self.assertEqual(profile['workspace_roots'], {str((ops / 'dr').resolve()): True})
+        self.assertTrue(profile['network']['enabled'])
+        self.assertEqual(self.meta(run)['reported_sandbox_policy']['type'], 'workspaceWrite')
+
     def test_add_dir_needs_workspace_write(self):
         file = self.base / 'p-full'
         file.write_text('instant x')

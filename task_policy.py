@@ -19,6 +19,8 @@ File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is op
                        "workspace-write" (Codex's own sandbox: writes only to the run's cwd and --add-dir)
   network_access       with workspace-write: allow network (default false)
   ops_root             directory whose per-task subdirectory `--add-dir` may grant: only <ops_root>/<task name>
+  deny_read            with workspace-write: paths the worker may not even read (e.g. ~/.ssh); uses a Codex
+                       permission profile instead of the legacy sandbox settings
 """
 import json
 import os
@@ -27,7 +29,7 @@ from pathlib import Path
 DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, design_model=None,
                 draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
                 masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None,
-                sandbox='danger-full-access', network_access=False, ops_root=None)
+                sandbox='danger-full-access', network_access=False, ops_root=None, deny_read=[])
 
 
 def path():

@@ -235,8 +235,9 @@ def sandbox_settings(writable):
     policy = load_policy()
     if policy['sandbox'] not in ('danger-full-access', 'workspace-write'):
         sys.exit(f"codex-task: 策略 sandbox 只能是 danger-full-access 或 workspace-write，不是 {policy['sandbox']}")
+    deny = [str(Path(x).expanduser()) for x in policy['deny_read']] if policy['sandbox'] == 'workspace-write' else []
     return dict(sandbox=policy['sandbox'], network_access=bool(policy['network_access']),
-                writable_roots=list(writable))
+                writable_roots=list(writable), deny_read=deny)
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,

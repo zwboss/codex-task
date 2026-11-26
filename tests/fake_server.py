@@ -78,13 +78,18 @@ while True:
         if Path('fail-start').exists():
             print('fake startup failure', file=sys.stderr, flush=True)
             sys.exit(3)
-        assert p['approvalPolicy'] == 'never' and p['sandbox'] in ('danger-full-access', 'workspace-write')
+        profile = p['config'].get('permissions', {}).get(p['config'].get('default_permissions', ''), None)
+        assert p['approvalPolicy'] == 'never' and (profile or p['sandbox'] in ('danger-full-access', 'workspace-write'))
         if method == 'thread/resume':
             thread = p['threadId']
         elif home:
             (home / 'sessions/2026/01/01').mkdir(parents=True, exist_ok=True)
             (home / f'sessions/2026/01/01/rollout-2026-01-01T00-00-00-{thread}.jsonl').write_text('{}\n')
-        if p['sandbox'] == 'workspace-write':
+        if profile:
+            granted = dict(type='workspaceWrite', writableRoots=[p['cwd']] + list(profile.get('workspace_roots', {})),
+                           networkAccess=bool(profile.get('network', {}).get('enabled')))
+            Path('profile.json').write_text(json.dumps(profile))  # tests read back what was requested
+        elif p['sandbox'] == 'workspace-write':
             ww = p['config'].get('sandbox_workspace_write', {})
             granted = dict(type='workspaceWrite', writableRoots=[p['cwd']] + list(ww.get('writable_roots', [])),
                            networkAccess=bool(ww.get('network_access')))
