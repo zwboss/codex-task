@@ -28,6 +28,9 @@ case "$real/" in
   *) echo "isolated-exec: 只允许在 ${MIRROR_ROOT} 或 ${OPS_ROOT} 下运行，拒绝 ${real}" >&2; exit 2 ;;
 esac
 props=(-p PrivateUsers=yes -p ProtectHome=read-only -p "ReadWritePaths=$MIRROR_ROOT" -p PrivateTmp=yes)
+# The user runtime directory holds live ssh control sockets, agent sockets and the session bus: an
+# authenticated connection could be reused without any key. The unit gets an empty one.
+props+=(-p "TemporaryFileSystem=/run/user/$(id -u):ro")
 # Inside the operations root only the task's own top-level directory is writable: others hold live bindings.
 if [ -n "$OPS_ROOT" ] && [[ "$real/" == "$OPS_ROOT"/* ]]; then
   rest=${real#"$OPS_ROOT"/}

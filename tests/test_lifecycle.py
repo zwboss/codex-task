@@ -355,6 +355,21 @@ class LifecycleTests(Harness):
         self.assertTrue(profile['network']['enabled'])
         self.assertEqual(self.meta(run)['reported_sandbox_policy']['type'], 'workspaceWrite')
 
+    def test_max_concurrent_refuses_one_more(self):
+        policy = self.base / 'mc-policy.json'
+        policy.write_text(json.dumps(dict(max_concurrent=1)))
+        self.env['CODEX_TASK_POLICY'] = str(policy)
+        run = self.task_start('busy1', 'hold', '--new')
+        file = self.base / 'p-mc'
+        file.write_text('instant x')
+        p = self.run_cli('start', '--task', 'busy2', '--new', '--cwd', self.work, '--prompt-file', file,
+                         '--allow-concurrent')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('达到上限 1', p.stderr)
+        self.cli('stop', run)
+        self.wait(run, 1)
+        self.wait(self.task_start('busy2', 'instant x', '--new'))
+
     def test_add_dir_needs_workspace_write(self):
         file = self.base / 'p-full'
         file.write_text('instant x')

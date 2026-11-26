@@ -190,6 +190,18 @@ def start_run(a, *, prepare=None):
     policy = load_policy()
     if policy['effort'] and a.effort != policy['effort']:  # checked first, before anything is read or started
         sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {a.effort}")
+    if policy['max_concurrent']:
+        from task_lifecycle import run_active
+        active = []
+        for path in RUNS.glob('*/meta.json'):
+            try:
+                if run_active(path.parent, load(path)):
+                    active.append(path.parent.name)
+            except (OSError, ValueError):
+                continue
+        if len(active) >= policy['max_concurrent']:
+            sys.exit(f"codex-task: 已有 {len(active)} 个任务在运行，达到上限 {policy['max_concurrent']}（策略 max_concurrent）："
+                     f"{', '.join(sorted(active))}。等其中一个结束，或用 send 继续已有任务。")
     cwd = str(Path(a.cwd).resolve())
     prompt = Path(a.prompt_file).read_bytes().decode('utf-8')
     if not prompt.strip():
