@@ -149,11 +149,14 @@ def fork_source(runs, source):
     return sid
 
 
-def plan_start(runs, name, role, new, confirm=False, max_rounds=None):
+def plan_start(runs, name, role, new, confirm=False, max_rounds=None, location=None, share=None):
     """Decide how a start continues the task. Call while holding task_lock.
 
-    Returns (resume_session_id or None, parent_run_name or None, prompt_prefix).
+    `location` and `share` read a session's state and context use (Codex's by default; an engine without
+    archiving or a known context size passes its own). Returns (resume_session_id or None, parent_run_name or
+    None, prompt_prefix).
     """
+    location, share = location or session_location, share or context_share
     history = runs_of(runs, name)
     closed = task_dir(runs) / f'{name}.closed'
     if not history and not new:
@@ -188,12 +191,12 @@ def plan_start(runs, name, role, new, confirm=False, max_rounds=None):
         return None, None, ''
     prev_run, prev_meta = work[-1]
     first_prompt = (work[0][0] / 'prompt.md').read_text(errors='replace')
-    where = session_location(prev_meta['session_id'])
-    share = context_share(prev_run, prev_meta)
+    where = location(prev_meta['session_id'])
+    used = share(prev_run, prev_meta)
     if where != 'active':
         return None, prev_run.name, handoff(prev_run, prev_meta, first_prompt, f'上一会话已{"归档" if where == "archived" else "找不到"}')
-    if share is not None and share > ROLLOVER:
-        return None, prev_run.name, handoff(prev_run, prev_meta, first_prompt, f'上一会话上下文已用 {share:.0%}')
+    if used is not None and used > ROLLOVER:
+        return None, prev_run.name, handoff(prev_run, prev_meta, first_prompt, f'上一会话上下文已用 {used:.0%}')
     return prev_meta['session_id'], prev_run.name, ''
 
 
@@ -335,14 +338,15 @@ def close(runs, codex, name):
     return sweep(runs, codex, apply=True, only_task=name)
 
 
-def task_table(runs):
+def task_table(runs, location=None):
+    location = location or session_location
     rows = {}
     for sid, s in sessions(runs).items():
         if not s['task']:
             continue
         r = rows.setdefault(s['task'], dict(runs=0, active_sessions=0, archived_sessions=0, running=False, last=0))
         r['runs'] += len(s['runs'])
-        r['active_sessions' if session_location(sid) == 'active' else 'archived_sessions'] += 1
+        r['active_sessions' if location(sid) == 'active' else 'archived_sessions'] += 1
         r['running'] |= s['active']
         r['last'] = max(r['last'], s['last'])
     for name, r in rows.items():
@@ -351,9 +355,9 @@ def task_table(runs):
     return sorted(rows.items(), key=lambda kv: -kv[1]['last'])
 
 
-def plan_send(runs, meta):
+def plan_send(runs, meta, location=None):
     """A send that reopens a finished run of a task. Call while holding task_lock."""
-    if session_location(meta['session_id']) == 'archived':
+    if (location or session_location)(meta['session_id']) == 'archived':
         raise TaskError(f"session of task {meta['task']} is archived; use start --task {meta['task']} to continue")
     busy = [r.name for r, m in runs_of(runs, meta['task'])
             if m.get('session_id') == meta['session_id'] and run_active(r, m)]

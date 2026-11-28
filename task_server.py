@@ -391,11 +391,15 @@ def worker(run, admit, finish_snapshot):
                 monitor = threading.Thread(target=monitor_memory, args=(directory, events, stop_monitor), daemon=True)
                 monitor.start()
         admit(run, meta)
-        proc = subprocess.Popen(meta['cmd'], cwd=meta['cwd'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        meta['server_pid'] = proc.pid
         if events is None:
             events = (run / 'events.jsonl').open('ab', buffering=0)
-        server = Server(run, meta, proc, events)
+        if meta.get('engine') == 'gemini':
+            from task_gemini import Driver
+            server = Driver(run, meta, events)
+        else:
+            proc = subprocess.Popen(meta['cmd'], cwd=meta['cwd'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            meta['server_pid'] = proc.pid
+            server = Server(run, meta, proc, events)
         server.loop()
         code = int(server.status != 'completed' or server.stopping)
         reason = 'stopped' if server.stopping else server.reason
@@ -420,7 +424,7 @@ def worker(run, admit, finish_snapshot):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-        if server:
+        if server and server.reader:
             server.reader.join(timeout=3)
 
         if (run / 'before.json').exists():

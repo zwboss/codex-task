@@ -264,6 +264,8 @@ PROGRESS_SKIP = tuple(p for p in SKIP_DELTA if b'agentMessage' not in p)
 
 
 def records(path, skip=SKIP_DELTA):
+    """Event records; Gemini's neutral task/* events are read in the same shape as Codex's."""
+    from task_engines import view
     if path.exists():
         with path.open('rb') as stream:
             for raw in stream:
@@ -273,7 +275,7 @@ def records(path, skip=SKIP_DELTA):
                     except ValueError:
                         continue
                     if isinstance(obj, dict):
-                        yield obj
+                        yield view(obj)
 
 
 def target_receipts(output):

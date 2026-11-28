@@ -7,11 +7,14 @@ from pathlib import Path
 import secrets
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'codex_task.py'
+sys.path.insert(0, str(ROOT))
+from codex_task import DEFAULT_MODEL  # noqa: E402
 
 
 def main():
@@ -35,7 +38,7 @@ def main():
         if ok:
             active.append(Path(result['run']))
             assert result['label'] == label
-            assert result['model'] == 'gpt-6.2-astra' and result['effort'] == 'high', result
+            assert result['model'] == DEFAULT_MODEL and result['effort'] == 'high', result
             assert result['prompt_sha256'] == hashlib.sha256(file.read_bytes()).hexdigest(), result
             assert result['first_user_message_sha256'] == result['prompt_sha256'], result
         return result

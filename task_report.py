@@ -234,4 +234,4 @@ def summary(data, meta, before, after, run_status, code, children, final):
             values.append(f"{key}={value if value is not None else 'unknown'}")
         lines.append('usage ' + ' '.join(values))
     lines.extend(data['limitations'])
-    return '\n'.join(lines) + '\n\n== codex final message\n' + final
+    return '\n'.join(lines) + f"\n\n== {meta.get('engine') or 'codex'} final message\n" + final

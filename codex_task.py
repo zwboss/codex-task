@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Run and steer background Codex tasks over a private app-server connection.
+"""Run and steer background model tasks: Codex (a private app-server connection) or Gemini (--engine gemini,
+the Antigravity CLI, always read-only).
 
 start reads a prompt file. send accepts text or --message-file. Runs finish
 automatically after their last turn. Sending to a finished run creates a linked
 run on the same thread. wait is the blocking completion notification for callers.
 watch streams one flushed line per milestone for monitors.
-Defaults: gpt-6.2-sol, high effort, never approve interactively, full access.
+Codex defaults: gpt-6.2-sol, high effort, never approve interactively, full access.
+Engines and what each can do: `codex-task engines`; details in docs/engines.md.
 """
 import argparse
 import json
@@ -96,9 +98,10 @@ def finish_snapshot(run, meta):
 
 
 def run_dir(name):
+    from task_engines import roots
     p = Path(name)
     if not p.is_absolute():
-        p = RUNS / name
+        p = next((r / name for r in roots(RUNS, 'all') if (r / name / 'meta.json').is_file()), RUNS / name)
     if not (p / 'meta.json').is_file():
         sys.exit(f'unknown run: {name}')
     return p
@@ -158,8 +161,12 @@ def a_cmd(argv):
 def attest_command(a):
     """Stable, versioned record of one run for the trading repo's commit-msg hook (schema v1)."""
     import subprocess
+    from task_engines import EngineError, engine_of
     run = run_dir(a.run)
     meta = load(run / 'meta.json')
+    if engine_of(meta) != 'codex':
+        raise EngineError('UNSUPPORTED', f'attest records Codex runs only; a {engine_of(meta)} run is not review '
+                          'evidence for a commit')
     before = load(run / 'before.json') if (run / 'before.json').exists() else None
     after = load(run / 'after.json') if (run / 'after.json').exists() else None
     code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
@@ -184,16 +191,26 @@ def attest_command(a):
 
 
 def start_run(a, *, prepare=None):
+    from task_engines import EngineError, choose, require, root as engine_root
     from task_lifecycle import check_name, plan_start, task_lock
     from task_policy import load as load_policy
 
     policy = load_policy()
-    if policy['effort'] and a.effort != policy['effort']:  # checked first, before anything is read or started
-        sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {a.effort}")
+    engine, model = choose(a.engine, a.model, DEFAULT_MODEL)
+    effort = (a.effort or DEFAULT_EFFORT) if engine == 'codex' else a.effort
+    if engine == 'codex' and policy['effort'] and effort != policy['effort']:  # checked first, before anything is read or started
+        sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {effort}")
+    if engine == 'gemini':
+        for flag, given in (('--fork', a.fork), ('--add-dir', a.add_dir), ('--allow-concurrent', a.allow_concurrent)):
+            if given:
+                raise EngineError('UNSUPPORTED', f'Gemini runs are read-only and cannot fork: {flag} is refused '
+                                  '(see `codex-task engines`)')
+    binary = require(engine, CODEX)
     if policy['max_concurrent']:
+        from task_engines import roots
         from task_lifecycle import run_active
         active = []
-        for path in RUNS.glob('*/meta.json'):
+        for path in (p for r in roots(RUNS, 'all') for p in r.glob('*/meta.json')):
             try:
                 if run_active(path.parent, load(path)):
                     active.append(path.parent.name)
@@ -207,9 +224,10 @@ def start_run(a, *, prepare=None):
     if not prompt.strip():
         sys.exit('empty prompt')
     name = check_name(a.task)
-    if a.role == 'review' and not a.readonly:
+    readonly = a.readonly or engine == 'gemini'
+    if a.role == 'review' and not readonly:
         sys.exit('codex-task: --role review requires --readonly')
-    if policy['design_model'] and policy['design_model'] in a.model:
+    if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
         # An independent design sees only the user's words and background, never the caller's draft.
         found = [w for w in policy['draft_markers'] if w in prompt]
         if found:
@@ -240,14 +258,16 @@ def start_run(a, *, prepare=None):
         from task_lifecycle import fork_source
         if not a.new or a.role != 'work':
             sys.exit('codex-task: --fork 只用于新建工作任务（加 --new；审查每轮都要全新会话，不能分叉）')
-        if policy['design_model'] and policy['design_model'] in a.model:
+        if policy['design_model'] and policy['design_model'] in model:
             sys.exit(f"codex-task: {policy['design_model']} 的独立方案要从全新会话开始，不能分叉已有会话")
         fork = fork_source(RUNS, a.fork)
-    with task_lock(RUNS, name):
-        resume, parent, prefix = plan_start(RUNS, name, a.role, a.new, a.confirm, policy['review_rounds'])
-        return launch(cwd, prefix + prompt, resume, a.model, a.effort, parent, a.label or name, a.readonly,
+    runs = engine_root(RUNS, engine)
+    gemini = dict(location=lambda sid: 'active', share=lambda run, meta: None) if engine == 'gemini' else {}
+    with task_lock(runs, name):
+        resume, parent, prefix = plan_start(runs, name, a.role, a.new, a.confirm, policy['review_rounds'], **gemini)
+        return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
-                      writable=writable, fork=fork)
+                      writable=writable, fork=fork, engine=engine, binary=binary)
 
 
 def sandbox_settings(writable):
@@ -261,15 +281,16 @@ def sandbox_settings(writable):
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
-           task=None, role=None, confirm=False, writable=(), fork=None):
+           task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None):
     import hashlib
     import subprocess
     import uuid
     from datetime import datetime
     from task_resources import launch_worker, ServiceState
     from task_audit import repo_root
+    from task_engines import root as engine_root
 
-    run = RUNS / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+    run = engine_root(RUNS, engine) / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     run.mkdir(parents=True, mode=0o700)
     (run / 'prompt.md').write_bytes(prompt.encode('utf-8'))
     root = repo_root(cwd)
@@ -277,8 +298,11 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                 parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
-                started_unix=time.time(), git=bool(root), cmd=[CODEX, 'app-server', '--listen', 'stdio://'],
-                status='starting', **sandbox_settings(writable))
+                started_unix=time.time(), git=bool(root), status='starting')
+    if engine == 'codex':
+        meta.update(cmd=[binary or CODEX, 'app-server', '--listen', 'stdio://'], **sandbox_settings(writable))
+    else:
+        meta.update(engine=engine, cmd=[binary], sandbox='plan+sandbox+snapshot')
     if readonly:
         meta.update(readonly_audit_version=2, readonly_verdict='只读未证实', readonly_violation=None)
     save(run / 'meta.json', meta)
@@ -354,8 +378,10 @@ def elapsed(meta):
 def control(a, *, prepare=None):
     import uuid
 
+    from task_engines import CAPABILITIES, EngineError, engine_of, root
     run = run_dir(a.run)
     meta = load(run / 'meta.json')
+    engine = engine_of(meta)
     mode = a.cmd
     msg = None
     if mode == 'send':
@@ -371,6 +397,9 @@ def control(a, *, prepare=None):
         else:
             if 'status' not in meta:
                 sys.exit('this active legacy run has no control channel')
+            if mode == 'send' and not CAPABILITIES[engine]['steer']:
+                raise EngineError('UNSUPPORTED', f'{engine} cannot take a message during a turn: use --queue (after '
+                                  'this turn) or --interrupt (end this turn and start one with this message)')
             if prepare:
                 # Capture the tail (or prior cursor) before the worker can process this send.
                 prepare(run, from_start=False)
@@ -387,16 +416,19 @@ def control(a, *, prepare=None):
         meta = load(run / 'meta.json')
         if not meta.get('session_id'):
             sys.exit('run has no session id')
+        from task_engines import require
         from task_lifecycle import plan_send, task_lock
+        same = dict(prepare=prepare, writable=meta.get('writable_roots', ()), engine=engine,
+                    binary=require(engine, CODEX))
         if not meta.get('task'):
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
-                          meta.get('label'), meta.get('readonly', False), prepare=prepare,
-                          writable=meta.get('writable_roots', ()))
-        with task_lock(RUNS, meta['task']):
-            plan_send(RUNS, meta)
+                          meta.get('label'), meta.get('readonly', False), **same)
+        runs = root(RUNS, engine)
+        with task_lock(runs, meta['task']):
+            plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine == 'gemini' else {}))
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
-                          meta.get('label'), meta.get('readonly', False), prepare=prepare,
-                          task=meta['task'], role=meta.get('role'), writable=meta.get('writable_roots', ()))
+                          meta.get('label'), meta.get('readonly', False), task=meta['task'], role=meta.get('role'),
+                          **same)
     ack = run / ('ack-' + path.name)
     deadline = time.monotonic() + 120
     while not ack.exists():
@@ -521,7 +553,8 @@ def report(a):
     for child in continuations(run):
         print('continued by:', child)
     print('done:', done, 'exit_code:', (run / 'exit_code').read_text().strip() if done else None)
-    print('\n== codex final message')
+    from task_engines import engine_of
+    print(f'\n== {engine_of(meta)} final message')
     print((run / 'result.md').read_text() if (run / 'result.md').exists() else '(no result.md)')
     if before and after:
         changed = changed_paths(before, after)
@@ -542,8 +575,10 @@ def report(a):
     print('\nlog:', run / 'codex.log')
 
 
-def discover_runs(include_rejected=False):
-    for path in sorted(RUNS.glob('*/meta.json'), reverse=True):
+def discover_runs(include_rejected=False, engine='codex'):
+    from task_engines import roots
+    paths = (p for r in roots(RUNS, engine) for p in r.glob('*/meta.json'))
+    for path in sorted(paths, key=lambda p: p.parent.name, reverse=True):
         try:
             meta = load(path)
         except (OSError, ValueError):
@@ -557,13 +592,15 @@ def discover_runs(include_rejected=False):
 
 
 def list_runs(a):
-    for run, meta in reversed(list(islice(discover_runs(a.include_rejected), 15))):
+    from task_engines import engine_of
+    for run, meta in reversed(list(islice(discover_runs(a.include_rejected, a.engine), 15))):
         done = (run / 'exit_code').exists()
         print(run.name, meta.get('session_id', '-'), meta.get('reported_model', meta.get('model')),
               status(run, meta), (run / 'exit_code').read_text().strip() if done else '',
               'readonly' if meta.get('readonly') else 'write', 'task=' + (meta.get('task') or '-'),
               'label=' + (meta.get('label') or '-'),
-              'parent=' + meta['parent_run'] if meta.get('parent_run') else '')
+              'parent=' + meta['parent_run'] if meta.get('parent_run') else '',
+              *(['engine=' + engine_of(meta)] if a.engine != 'codex' else []))
 
 
 def find_runs(a):
@@ -572,7 +609,7 @@ def find_runs(a):
 
     cwd = str(Path(a.cwd).resolve()) if a.cwd else None
     matches = []
-    for run, meta in discover_runs():
+    for run, meta in discover_runs(engine=a.engine):
         if meta.get('label') != a.label or (cwd and meta.get('cwd') != cwd):
             continue
         if a.running and ((run / 'exit_code').exists() or worker_gone(meta) or meta.get('admitted') is False):
@@ -582,21 +619,44 @@ def find_runs(a):
         print(name)
 
 
-def tasks_command(_):
+def tasks_command(a):
+    from task_engines import ENGINES, root
     from task_lifecycle import task_table
-    for name, r in task_table(RUNS):
-        print(name, r['state'], f"runs={r['runs']}", f"sessions={r['active_sessions']}+{r['archived_sessions']}archived",
-              time.strftime('%m-%d %H:%M', time.localtime(r['last'])))
+    for engine in (ENGINES if a.engine == 'all' else (a.engine,)):
+        location = (lambda sid: 'active') if engine == 'gemini' else None
+        for name, r in task_table(root(RUNS, engine), location=location):
+            print(name, r['state'], f"runs={r['runs']}", f"sessions={r['active_sessions']}+{r['archived_sessions']}archived",
+                  time.strftime('%m-%d %H:%M', time.localtime(r['last'])),
+                  *(['engine=' + engine] if a.engine != 'codex' else []))
 
 
 def close_command(a):
-    from task_lifecycle import check_name, close
-    for line in close(RUNS, CODEX, check_name(a.task)):
-        print(json.dumps(line, ensure_ascii=False))
+    from task_engines import root
+    from task_lifecycle import TaskError, check_name, close, run_active, runs_of, task_dir
+    if a.engine == 'gemini':
+        # Nothing to archive: agy keeps its own conversations. The task just stops being continued.
+        runs = root(RUNS, 'gemini')
+        history = runs_of(runs, check_name(a.task))
+        if not history:
+            raise TaskError(f'unknown task {a.task}')
+        busy = [r.name for r, m in history if run_active(r, m)]
+        if busy:
+            raise TaskError(f'task {a.task} still has running runs: {", ".join(busy)}; stop or wait first')
+        save(task_dir(runs) / f'{a.task}.closed', dict(closed_unix=time.time()))
+    else:
+        for line in close(RUNS, CODEX, check_name(a.task)):
+            print(json.dumps(line, ensure_ascii=False))
     print(f'closed {a.task}')
 
 
 def sweep_command(a):
+    if a.engine == 'gemini':
+        from task_gemini import sweep_snapshots
+        lines = sweep_snapshots(a.apply)
+        for line in lines:
+            print(json.dumps(line, ensure_ascii=False))
+        print(f"{'applied' if a.apply else 'dry run'}: {len(lines)} leftover snapshot(s)")
+        return
     from task_lifecycle import sweep
     lines = sweep(RUNS, CODEX, a.apply, limit=a.limit)
     for line in lines:
@@ -638,6 +698,16 @@ def positive_int(value):
     return n
 
 
+def add_engine_filter(parser):
+    parser.add_argument('--engine', choices=('codex', 'gemini', 'all'), default='codex',
+                        help='which engine\'s runs (default codex)')
+
+
+def engines_command(_):
+    from task_engines import describe
+    print(json.dumps(describe(CODEX), indent=1))
+
+
 def add_watch_options(parser):
     from task_cursor import cursor_name
     parser.add_argument('--watch', action='store_true', help='print the receipt, then stream milestones through completion')
@@ -657,7 +727,7 @@ def main(argv=None):
     # Only build the selected parser on the hot query path. Global help and
     # unknown commands retain the complete command list.
     commands = ('start', 'find', 'template', 'audit', 'wait', 'watch', 'report', 'list', 'progress', 'send', 'stop',
-                'interrupt', 'tasks', 'close', 'sweep')
+                'interrupt', 'tasks', 'close', 'sweep', 'engines')
     selected = argv[0] if argv and argv[0] in commands else None
     if selected is None or selected == 'start':
         s = sub.add_parser('start', help='start a detached task from a prompt file')
@@ -671,8 +741,11 @@ def main(argv=None):
                             'the source session is left as it is')
         s.add_argument('--role', choices=('work', 'review'), default='work',
                        help='review always gets a fresh session and is archived after it ends (needs --readonly)')
-        s.add_argument('--model', default=DEFAULT_MODEL)
-        s.add_argument('--effort', default=DEFAULT_EFFORT)
+        s.add_argument('--engine', choices=('codex', 'gemini'),
+                       help='model backend (default codex; a --model named gemini-* implies gemini); gemini runs are '
+                            'read-only and have their own task history')
+        s.add_argument('--model', help=f'default: {DEFAULT_MODEL} on codex, the engine default on gemini')
+        s.add_argument('--effort', help=f'default: {DEFAULT_EFFORT} on codex; on gemini only passed when given')
         s.add_argument('--label', help='searchable task label, inherited by send continuations')
         s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
         s.add_argument('--add-dir', action='append', metavar='DIR',
@@ -687,6 +760,7 @@ def main(argv=None):
         f.add_argument('--label', required=True)
         f.add_argument('--cwd', help='match this exact working directory')
         f.add_argument('--running', action='store_true', help='only include active runs')
+        add_engine_filter(f)
         f.set_defaults(func=find_runs)
     if selected is None or selected == 'template':
         t = sub.add_parser('template', help='print the five-part trading task template (or --review)')
@@ -724,6 +798,7 @@ def main(argv=None):
     if selected is None or selected == 'list':
         lister = sub.add_parser('list', help='list the last 15 runs')
         lister.add_argument('--include-rejected', action='store_true', help='also show workspace lock refusals')
+        add_engine_filter(lister)
         lister.set_defaults(func=list_runs)
     if selected is None or selected == 'progress':
         p = sub.add_parser('progress', help='show recent commands, changes, messages, plan and usage')
@@ -750,16 +825,24 @@ def main(argv=None):
         p.add_argument('run')
         p.set_defaults(func=attest_command)
     if selected is None or selected == 'tasks':
-        sub.add_parser('tasks', help='list tasks with their sessions and state').set_defaults(func=tasks_command)
+        p = sub.add_parser('tasks', help='list tasks with their sessions and state')
+        add_engine_filter(p)
+        p.set_defaults(func=tasks_command)
     if selected is None or selected == 'close':
         p = sub.add_parser('close', help='mark a task finished and archive all its sessions')
         p.add_argument('task')
+        p.add_argument('--engine', choices=('codex', 'gemini'), default='codex', help='whose history of the task')
         p.set_defaults(func=close_command)
     if selected is None or selected == 'sweep':
         p = sub.add_parser('sweep', help='archive finished review, closed and idle sessions (dry run unless --apply)')
         p.add_argument('--apply', action='store_true', help='really archive; without it only print what would happen')
         p.add_argument('--limit', type=int, help='stop after this many sessions (for a careful first pass)')
+        p.add_argument('--engine', choices=('codex', 'gemini'), default='codex',
+                       help='gemini: remove leftover snapshots of runs that ended')
         p.set_defaults(func=sweep_command)
+    if selected is None or selected == 'engines':
+        sub.add_parser('engines', help='what each engine can do and whether its CLI is installed (JSON)').set_defaults(
+            func=engines_command)
     if os.environ.get('CODEX_TASK_WORKER') and a_cmd(argv) in WORKER_REFUSED:
         sys.exit('codex-task: 在 Codex 任务内部不能启动或操控任务（审查和后续轮次由 Claude 安排）。'
                  '把需要的审查或后续工作写进最终报告。')
@@ -768,7 +851,12 @@ def main(argv=None):
         a.cmd = 'send'
     else:
         a = ap.parse_args(argv)
-    a.func(a)
+    from task_engines import EngineError
+    try:
+        a.func(a)
+    except EngineError as error:
+        print(error, file=sys.stderr)
+        raise
 
 
 

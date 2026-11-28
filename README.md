@@ -1,6 +1,6 @@
 # codex-task
 
-在后台跑 Codex 任务的命令行工具：一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
+在后台跑模型任务的命令行工具，有两个引擎：Codex（默认）和 Gemini（`--engine gemini`，Antigravity CLI，只读）。一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
 
 ## 环境要求
 
@@ -9,6 +9,7 @@
   - macOS：通过系统 `libproc`/`sysctl` 做进程存活、僵尸检测与 PID 复用识别；任务以独立会话子进程运行（降级为 `nice`，不提供 Linux systemd 的 cgroup 限额和挂载命名空间路径屏蔽）。
 - Python 3.10+、git（建议 2.31+）。
 - Codex CLI，已登录：`codex login`。按顺序查找 `CODEX_TASK_BINARY`、`~/.local/bin/codex`、`PATH` 中的 `codex`。
+- 用 Gemini 时还要 Antigravity CLI，已登录（交互运行一次 `agy`）。按顺序查找 `AGY_BIN`、`~/.local/bin/agy`、`PATH` 中的 `agy`。只用 Codex 的机器不用装。
 
 ## 安装
 
@@ -16,6 +17,7 @@
 git clone <本仓库地址> ~/.local/share/codex-task
 mkdir -p ~/.local/bin
 ln -s ~/.local/share/codex-task/codex_task.py ~/.local/bin/codex-task
+ln -s ~/.local/share/codex-task/agy_ask.py ~/.local/bin/agy-ask      # 可选：同步问 Gemini 的入口
 codex-task --help
 ```
 
@@ -43,7 +45,11 @@ codex-task start --task fix-login --role review --readonly --cwd ~/code/myrepo -
 # 6. 分叉：新任务从另一个任务的会话（或一个会话号）的副本开始，原会话不变
 codex-task start --task ask-login --new --fork fix-login --readonly --cwd ~/code/myrepo --prompt-file question.md
 
-# 7. 收尾
+# 7. Gemini：同样的命令，加 --engine gemini（或 --model gemini-…）；只读，同名任务和 Codex 各有各的历史
+codex-task start --engine gemini --task login-plan --new --cwd ~/code/myrepo --prompt-file question.md --watch
+agy-ask --name login-plan --prompt-file question.md ~/code/myrepo   # 等它答完，只打印答案文件的路径
+
+# 8. 收尾
 codex-task close fix-login           # 任务完成，归档它的全部会话
 codex-task tasks                     # 所有任务的状态
 codex-task sweep --apply             # 归档已结束的审查、已关闭的任务和闲置 24 小时以上的会话
@@ -54,9 +60,10 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 - 同一任务同时只能有一个写运行，有运行中的就用 `send`。同一个 git 工作树同时也只接一个写运行；只读分析加 `--readonly` 可以并行。
 - 在 Codex 任务内部不能再启动或操控别的任务。
 - `--fork` 只用于新建的工作任务：审查每轮都是全新会话；策略里指定的独立方案模型也不能分叉。
-- 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改。
+- 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改（Gemini 的默认模型见 `codex-task engines`）。
+- Gemini 只读、不能分叉、运行中不能插话（用 `--queue` 或 `--interrupt`）；做不到的事明确拒绝（`UNSUPPORTED`，退出码 2），没装它的 CLI 报 `ENGINE_NOT_FOUND`（退出码 3），都不影响 Codex。
 
-其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)。
+其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，两个引擎的能力差别、Gemini 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
 
 ## 可选：策略文件
 

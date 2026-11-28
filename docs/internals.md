@@ -47,7 +47,7 @@ codex-task sweep --apply         # 真正归档
 
 worker 的 PATH 最前面是 `git-guard/`，里面的 `git`、`ssh`、`claude` 替身按策略文件的 `protected_repos`、`blocked_ssh_hosts`、`block_claude` 拒绝相应操作（`git commit`/`push` 加 `--no-verify` 也一样）；没有策略时直接转给真正的命令。
 
-清扫只处理本工具记录过的会话，跳过运行中的会话；对象是已结束的 review、已 close 的任务，以及最后活动超过 24 小时（`CODEX_TASK_IDLE_HOURS`）的会话。是否已归档每次都从 `$CODEX_HOME` 的会话目录实时判断，不另存标记，所以可以重复执行。之后再 `start` 同一任务会在新会话里带交接继续。
+清扫跳过运行中的会话；对象是本工具记录过的会话中已结束的 review、已 close 的任务和最后活动超过 24 小时（`CODEX_TASK_IDLE_HOURS`）的会话，以及 Codex 索引里本工具没记录、也不是用户自己开的、闲置超过 24 小时的线程（子代理、脚本或早期运行留下的；`task_lifecycle.untracked`）。是否已归档每次都从 `$CODEX_HOME` 的会话目录实时判断，不另存标记，所以可以重复执行。之后再 `start` 同一任务会在新会话里带交接继续。
 
 将启动 JSON 中的 `run` 用作后续的 `$run`。核对提示文件 SHA、`prompt_sha256` 和 `first_user_message_sha256`。后者来自当前运行第一回合的用户消息。启动会等到收到回显或观察到模型开始工作。协议未回显、运行先结束或等待满 120 秒时，该字段可为 `null`。发现两个 SHA 不一致时 worker 报错并结束。
 

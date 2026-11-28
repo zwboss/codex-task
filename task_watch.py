@@ -10,6 +10,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
+from task_engines import view
 from task_io import load, process_cmdline, process_state
 
 POLL_SECONDS = 0.25
@@ -183,6 +184,8 @@ class Milestones:
         turn = p.get('turn') or {}
         if method == 'codex-task/memory':
             output('memory', p['message'])
+        elif method == 'task/notice':
+            output('notice', p.get('message', ''))
         elif method == 'turn/started':
             self.plan.clear()
             output('turn', 'started ' + turn.get('id', ''))
@@ -218,7 +221,7 @@ class Milestones:
         scanned_at = self.collect_receipts(receipts, queued)
         for line in self.events.lines():
             try:
-                obj = json.loads(line)
+                obj = view(json.loads(line))
                 stamp = obj.get('_recorded_unix') or self.events.path.stat().st_mtime
                 self.record_activity(obj.get('method', 'rpc response'), stamp)
                 # Untimed RPC replies have no milestone. Their file mtime can
