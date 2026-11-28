@@ -401,9 +401,24 @@ class LifecycleTests(Harness):
                          '--allow-concurrent')
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('达到上限 1', p.stderr)
+        # Gemini runs are read-only and light: they are not limited and do not count
+        self.env['AGY_BIN'] = str(ROOT / 'tests/fake_agy.py')
+        self.env['TMPDIR'] = str(self.base)
+        plain = self.base / 'plain'                      # the work repo has no commit to snapshot yet
+        plain.mkdir()
+        p = self.run_cli('start', '--engine', 'gemini', '--task', 'busy3', '--new', '--cwd', plain,
+                         '--prompt-file', file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.wait(Path(json.loads(p.stdout)['run']))
         self.cli('stop', run)
         self.wait(run, 1)
-        self.wait(self.task_start('busy2', 'instant x', '--new'))
+        held = self.base / 'p-hold'
+        held.write_text('hold')
+        p = self.run_cli('start', '--engine', 'gemini', '--task', 'busy4', '--new', '--cwd', plain, '--prompt-file', held)
+        gemini = Path(json.loads(p.stdout)['run'])
+        self.wait(self.task_start('busy2', 'instant x', '--new'))   # a running Gemini run takes no Codex slot
+        (self.base / 'agy-gate').touch()
+        self.wait(gemini)
 
     def test_add_dir_needs_workspace_write(self):
         file = self.base / 'p-full'

@@ -206,11 +206,11 @@ def start_run(a, *, prepare=None):
                 raise EngineError('UNSUPPORTED', f'Gemini runs are read-only and cannot fork: {flag} is refused '
                                   '(see `codex-task engines`)')
     binary = require(engine, CODEX)
-    if policy['max_concurrent']:
-        from task_engines import roots
+    if engine == 'codex' and policy['max_concurrent']:
+        # The limit is for local build and test load: read-only Gemini runs neither count nor are limited.
         from task_lifecycle import run_active
         active = []
-        for path in (p for r in roots(RUNS, 'all') for p in r.glob('*/meta.json')):
+        for path in RUNS.glob('*/meta.json'):
             try:
                 if run_active(path.parent, load(path)):
                     active.append(path.parent.name)

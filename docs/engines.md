@@ -87,11 +87,11 @@ $CODEX_TASK_RUNS/                     默认 ~/.local/state/codex-task/runs
 
 Gemini 的运行放在 `.engines/` 下，旧版本的 codex-task 扫描 `runs/*/meta.json` 时看不到它们，回退版本不会把它们当 Codex 运行处理。`find`、`list`、`tasks` 默认只看 Codex，`--engine gemini` 或 `--engine all` 扩大范围；`close`、`sweep` 用 `--engine gemini` 处理 Gemini 的任务和遗留快照。
 
-机器的并发上限（策略 `max_concurrent`）两个引擎合计。
+机器的并发上限（策略 `max_concurrent`）只数 Codex 的运行：它管的是本地编译和跑测试的负载，Gemini 只读、本地几乎不耗资源，既不计入，也不受它限制。
 
 ## 策略文件
 
-格式不变，也不加新键（旧版本遇到未知键会拒绝运行，两台机器升级不同步时会出事）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对两个引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read` 只管 Codex。
+格式不变，也不加新键（旧版本遇到未知键会拒绝运行，两台机器升级不同步时会出事）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对两个引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
 
 ## agy-ask
 
