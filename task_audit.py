@@ -319,7 +319,7 @@ def summarize(run, meta):
     periods = {}
     seen_turns = set()
     thread_total = None
-    first_base = None if meta.get('resumed_from') else 0
+    first_base = None if meta.get('resumed_from') or meta.get('forked_from') else 0
     for seq, obj in enumerate(records(run / 'events.jsonl')):
         p = obj.get('params', {})
         own_thread = p.get('threadId') in (None, meta.get('session_id')) or not meta.get('session_id')

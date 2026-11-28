@@ -40,7 +40,10 @@ codex-task start --task fix-login --cwd ~/code/myrepo --prompt-file next.md
 # 5. 审查：每轮新开只读会话
 codex-task start --task fix-login --role review --readonly --cwd ~/code/myrepo --prompt-file review.md
 
-# 6. 收尾
+# 6. 分叉：新任务从另一个任务的会话（或一个会话号）的副本开始，原会话不变
+codex-task start --task ask-login --new --fork fix-login --readonly --cwd ~/code/myrepo --prompt-file question.md
+
+# 7. 收尾
 codex-task close fix-login           # 任务完成，归档它的全部会话
 codex-task tasks                     # 所有任务的状态
 codex-task sweep --apply             # 归档已结束的审查、已关闭的任务和闲置 24 小时以上的会话
@@ -50,6 +53,7 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 - 每次 `start` 必须带 `--task 名字`；名字不存在要加 `--new`，已存在不能加 `--new`。
 - 同一任务同时只能有一个写运行，有运行中的就用 `send`。同一个 git 工作树同时也只接一个写运行；只读分析加 `--readonly` 可以并行。
 - 在 Codex 任务内部不能再启动或操控别的任务。
+- `--fork` 只用于新建的工作任务：审查每轮都是全新会话；策略里指定的独立方案模型也不能分叉。
 - 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改。
 
 其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)。

@@ -53,6 +53,34 @@ class LifecycleTests(Harness):
         p = self.run_cli('start', '--task', 'real', '--new', '--cwd', self.work, '--prompt-file', file)
         self.assertIn('already exists', p.stderr)
 
+    def test_fork_starts_a_new_task_on_a_copy_and_leaves_the_source_alone(self):
+        first = self.task_start('base', 'instant first', '--new')
+        self.wait(first)
+        source = self.meta(first)['session_id']
+        forked = self.task_start('side', 'instant question', '--new', '--fork', 'base')
+        self.wait(forked)
+        meta = self.meta(forked)
+        self.assertEqual(meta['forked_from'], source)
+        self.assertIsNone(meta['resumed_from'])
+        self.assertNotEqual(meta['session_id'], source)
+        forks = [r for r in self.wire() if r.get('method') == 'thread/fork']
+        self.assertEqual([r['params']['threadId'] for r in forks], [source])
+        again = self.task_start('base', 'instant second')
+        self.wait(again)
+        self.assertEqual(self.meta(again)['resumed_from'], source)  # the source task continues its own session
+        more = self.task_start('side', 'instant follow-up')
+        self.wait(more)
+        self.assertEqual(self.meta(more)['resumed_from'], meta['session_id'])
+        file = self.base / 'p'
+        file.write_text('instant x')
+        p = self.run_cli('start', '--task', 'base', '--fork', 'side', '--cwd', self.work, '--prompt-file', file)
+        self.assertIn('--fork', p.stderr)
+        p = self.run_cli('start', '--task', 'other', '--new', '--fork', 'nosuch', '--cwd', self.work, '--prompt-file', file)
+        self.assertIn('not a task with a work session', p.stderr)
+        p = self.run_cli('start', '--task', 'rev', '--new', '--fork', 'base', '--role', 'review', '--readonly',
+                         '--cwd', self.work, '--prompt-file', file)
+        self.assertNotEqual(p.returncode, 0)
+
     def test_work_runs_reuse_one_session_and_roll_over_when_context_is_large(self):
         first = self.task_start('fix', 'instant first', '--new')
         self.wait(first)

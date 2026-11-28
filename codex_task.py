@@ -235,11 +235,19 @@ def start_run(a, *, prepare=None):
         if missing:
             sys.exit('codex-task: review brief must contain: ' + ' / '.join(missing) +
                      ' (start from `codex-task template --review`)')
+    fork = None
+    if a.fork:
+        from task_lifecycle import fork_source
+        if not a.new or a.role != 'work':
+            sys.exit('codex-task: --fork 只用于新建工作任务（加 --new；审查每轮都要全新会话，不能分叉）')
+        if policy['design_model'] and policy['design_model'] in a.model:
+            sys.exit(f"codex-task: {policy['design_model']} 的独立方案要从全新会话开始，不能分叉已有会话")
+        fork = fork_source(RUNS, a.fork)
     with task_lock(RUNS, name):
         resume, parent, prefix = plan_start(RUNS, name, a.role, a.new, a.confirm, policy['review_rounds'])
         return launch(cwd, prefix + prompt, resume, a.model, a.effort, parent, a.label or name, a.readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
-                      writable=writable)
+                      writable=writable, fork=fork)
 
 
 def sandbox_settings(writable):
@@ -253,7 +261,7 @@ def sandbox_settings(writable):
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
-           task=None, role=None, confirm=False, writable=()):
+           task=None, role=None, confirm=False, writable=(), fork=None):
     import hashlib
     import subprocess
     import uuid
@@ -265,7 +273,7 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     run.mkdir(parents=True, mode=0o700)
     (run / 'prompt.md').write_bytes(prompt.encode('utf-8'))
     root = repo_root(cwd)
-    meta = dict(run=str(run), cwd=cwd, model=model, effort=effort, resumed_from=resume,
+    meta = dict(run=str(run), cwd=cwd, model=model, effort=effort, resumed_from=resume, forked_from=fork,
                 parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
@@ -506,7 +514,7 @@ def report(a):
         return
     print('== run'); print(json.dumps({k: meta.get(k) for k in (
         'run', 'cwd', 'session_id', 'reported_model', 'reported_reasoning_effort', 'reported_sandbox',
-        'resumed_from', 'parent_run', 'started_at', 'status', 'reason', 'label', 'readonly', 'readonly_verdict', 'readonly_violation',
+        'resumed_from', 'forked_from', 'parent_run', 'started_at', 'status', 'reason', 'label', 'readonly', 'readonly_verdict', 'readonly_violation',
         'prompt_sha256', 'first_user_message_sha256')}, ensure_ascii=False, indent=1))
     if 'resources' in meta:
         print('== resources'); print(json.dumps(meta['resources'], ensure_ascii=False, indent=1))
@@ -658,6 +666,9 @@ def main(argv=None):
         s.add_argument('--task', required=True,
                        help='task name; work runs of a task reuse one session (new session with a handoff when it is archived or over the context limit)')
         s.add_argument('--new', action='store_true', help='create the task; required the first time, refused if it exists')
+        s.add_argument('--fork', metavar='TASK_OR_SESSION',
+                       help='with --new: start the task on a copy of another task\'s session (or of a session id); '
+                            'the source session is left as it is')
         s.add_argument('--role', choices=('work', 'review'), default='work',
                        help='review always gets a fresh session and is archived after it ends (needs --readonly)')
         s.add_argument('--model', default=DEFAULT_MODEL)

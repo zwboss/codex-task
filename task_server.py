@@ -134,7 +134,7 @@ class Server:
         self.seq += 1
         self.write(dict(id=self.seq, method=method, params=params))
         # Cold startup can wait on local I/O and the CLI's model catalogue refresh.
-        deadline = time.monotonic() + (120 if method in ('initialize', 'thread/start', 'thread/resume') else 30)
+        deadline = time.monotonic() + (120 if method in ('initialize', 'thread/start', 'thread/resume', 'thread/fork') else 30)
         while time.monotonic() < deadline:
             try:
                 raw = self.incoming.get(timeout=max(0, deadline - time.monotonic()))
@@ -293,9 +293,14 @@ class Server:
             method = 'thread/resume'
             params['threadId'] = m['resumed_from']
             self.lock_thread(m['resumed_from'])
+        elif m.get('forked_from'):
+            # A copy of the source thread's history under a new id; the source is neither locked nor changed.
+            method = 'thread/fork'
+            params['threadId'] = m['forked_from']
         r = self.rpc(method, **params)
         self.thread = r['thread']['id']
-        if not self.thread or (m['resumed_from'] and self.thread != m['resumed_from']):
+        if (not self.thread or (m['resumed_from'] and self.thread != m['resumed_from'])
+                or self.thread == m.get('forked_from')):
             raise ValueError('unexpected thread identity')
         granted = r['sandbox']
         if r['approvalPolicy'] != 'never':

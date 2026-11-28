@@ -134,6 +134,21 @@ def handoff(prev_run, prev_meta, first_prompt, reason):
             '# 本轮任务\n\n')
 
 
+def fork_source(runs, source):
+    """The session id a `start --fork` copies: the latest work session of a task, or a session id itself."""
+    import re
+    work = [m['session_id'] for _, m in runs_of(runs, source) if m.get('role', 'work') == 'work' and m.get('session_id')] \
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', source) else []
+    sid = work[-1] if work else source
+    if not work and not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', sid):
+        raise TaskError(f'--fork {source}: not a task with a work session and not a session id '
+                        f'(tasks: {", ".join(known_tasks(runs)[:12]) or "none"})')
+    where = session_location(sid)
+    if where != 'active':
+        raise TaskError(f'--fork {source}: session {sid} is {"archived" if where == "archived" else "not found"}')
+    return sid
+
+
 def plan_start(runs, name, role, new, confirm=False, max_rounds=None):
     """Decide how a start continues the task. Call while holding task_lock.
 

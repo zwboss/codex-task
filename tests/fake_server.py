@@ -82,7 +82,7 @@ while True:
         assert p['approvalPolicy'] == 'never' and (profile or p['sandbox'] in ('danger-full-access', 'workspace-write'))
         if method == 'thread/resume':
             thread = p['threadId']
-        elif home:
+        elif home:  # thread/start and thread/fork: this process's own new thread
             (home / 'sessions/2026/01/01').mkdir(parents=True, exist_ok=True)
             (home / f'sessions/2026/01/01/rollout-2026-01-01T00-00-00-{thread}.jsonl').write_text('{}\n')
         if profile:
