@@ -189,7 +189,7 @@ def attest_command(a):
         exit_code=int(code) if code not in (None, '') else None, session_id=meta.get('session_id'),
         repo=meta.get('repo_key'), git_common_dir=common, head=(after or {}).get('head'),
         files=files, tainted=tainted, started_unix=meta.get('started_unix'), ended_unix=meta.get('ended_unix'),
-        engine=engine_of(meta),
+        engine=engine_of(meta), model=meta.get('model'), effort=meta.get('effort'),
     ), ensure_ascii=False, indent=1))
 
 
@@ -233,6 +233,11 @@ def start_run(a, *, prepare=None):
     readonly = a.readonly or engine in ('gemini', 'claude')
     if a.role == 'review' and not readonly:
         sys.exit('codex-task: --role review requires --readonly')
+    design = engine == 'codex' and policy['design_model'] and policy['design_model'] in model
+    if a.role == 'review' and policy['review_model'] and not design and (engine, model) != ('codex', policy['review_model']):
+        # The reviewer is fixed by the house: a review by another engine or model is not the review asked for.
+        sys.exit(f"codex-task: 审查一律用 Codex 的 {policy['review_model']}（策略 review_model），"
+                 f"不接受 {engine} 的 {model or '默认模型'}；去掉 --engine 和 --model 即可")
     if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
         # An independent design sees only the user's words and background, never the caller's draft.
         found = [w for w in policy['draft_markers'] if w in prompt]

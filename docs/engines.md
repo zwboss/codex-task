@@ -39,7 +39,7 @@ codex-task start --task cache-plan --new --model "$design_model" --role review -
 | `--fork` | 原生分叉 | 拒绝：agy 没有无界面的分叉 | 拒绝 |
 | 上下文过半换会话 | 有 | 没有（agy 不报上下文大小），`progress` 显示 `unknown` | 不适用（一轮就结束） |
 | `audit` | 全量命令审计 | 观察到的工具调用、被拒的动作、快照覆盖范围；真实仓库前后快照照样比对 | 和 Codex 同一套：每条 Bash 命令按 Codex 的规则分析，真实仓库前后快照比对 |
-| `attest` | `codex-task-attest-v1` | 拒绝（非零退出）：Gemini 的运行不能当提交审查的证据 | `codex-task-attest-v1`，字段和含义与 Codex 相同，多一个 `engine` |
+| `attest` | `codex-task-attest-v1`（带 `engine`、`model`、`effort`，提交钩子可以核对审查用的是哪个模型） | 拒绝（非零退出）：Gemini 的运行不能当提交审查的证据 | `codex-task-attest-v1`，字段和含义与 Codex 相同 |
 | `close` / `sweep` | 归档 Codex 会话 | 只关本工具的记录、清掉遗留快照，不动 agy 自己的对话存储 | `close --engine claude` 只关本工具的记录 |
 
 错误信息以错误码开头（如 `codex-task: UNSUPPORTED: …`）；退出码 2 表示调用不对，3 表示环境不满足（带 `--watch` 时一律 2，回执的 `reason` 里有错误码）：
@@ -111,7 +111,7 @@ Gemini 和 Claude 的运行放在 `.engines/gemini/`、`.engines/claude/` 下（
 
 ## 策略文件
 
-格式不变，也不加新键（旧版本遇到未知键会拒绝运行，两台机器升级不同步时会出事）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对所有引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
+新键只在必要时加：旧版本遇到未知键会拒绝运行，所以加了新键的版本要在每台机器上都装好以后，才能在策略文件里写这个键。`review_model`（审查一律用 Codex 的这个模型，别的引擎和模型启动前拒绝；独立方案模型不受它限制）就是这样加的。审查任务单的句子（`review_phrases`、`confirm_phrase`）对所有引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
 
 ## agy-ask
 

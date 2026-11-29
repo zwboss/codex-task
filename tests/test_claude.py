@@ -153,6 +153,26 @@ class ClaudeTests(Harness):
         p = self.run_cli('tasks', '--engine', 'claude')
         self.assertIn('byname', p.stdout)
 
+    def test_the_house_review_model_binds_every_review(self):
+        policy = Path(self.env['CODEX_TASK_POLICY'])
+        policy.write_text(json.dumps(dict(review_phrases=[RULE.strip()], review_model='gpt-6.2-sol', design_model='astra')))
+        for flags in (['--engine', 'claude'], ['--model', 'claude-test'], ['--model', 'gpt-6.2-other']):
+            p = self.run_cli('start', '--task', 'bound', '--new', *flags, '--role', 'review', '--readonly', '--cwd',
+                             self.work, '--prompt-file', self.prompt_file('look' + RULE))
+            self.assertNotEqual(p.returncode, 0, (flags, p.stdout))
+            self.assertIn('review_model', p.stderr)
+        self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
+        p = self.run_cli('start', '--task', 'bound', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+                         '--prompt-file', self.prompt_file('instant look' + RULE))
+        self.assertEqual(p.returncode, 0, p.stderr)                      # the default Codex model is the house's
+        run = Path(json.loads(p.stdout.splitlines()[0])['run'])
+        self.wait(run)
+        record = self.attest(run)
+        self.assertEqual((record['engine'], record['model']), ('codex', 'gpt-6.2-sol'))
+        p = self.run_cli('start', '--task', 'design', '--new', '--model', 'gpt-6.2-astra', '--role', 'review', '--readonly',
+                         '--cwd', self.work, '--prompt-file', self.prompt_file('instant design' + RULE))
+        self.assertEqual(p.returncode, 0, p.stderr)                      # an independent design is not a review
+
     def test_a_missing_login_says_so(self):
         run = self.review('nolog', 'auth', code=1)
         self.assertIn('AUTH_REQUIRED', self.meta(run)['reason'])

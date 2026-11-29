@@ -6,6 +6,9 @@ File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is op
   review_phrases       sentences every --role review brief must contain
   confirm_phrase       sentence a --confirm brief must also contain
   review_rounds        at most this many review rounds per task; one --confirm round may follow
+  review_model         every --role review runs on Codex with exactly this model (e.g. "gpt-6.2-sol"); a review on
+                       another engine or model is refused before it starts. An independent design run (its model
+                       contains design_model) is not a review and is not bound by it
   design_model         model name substring (e.g. "astra") whose briefs must not contain draft_markers
   draft_markers        phrases that betray a draft in a design brief
   protected_repos      repo roots the worker may not commit to or push from
@@ -27,7 +30,7 @@ import json
 import os
 from pathlib import Path
 
-DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, design_model=None,
+DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, review_model=None, design_model=None,
                 draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
                 masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None,
                 sandbox='danger-full-access', network_access=False, ops_root=None, deny_read=[], max_concurrent=None)
