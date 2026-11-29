@@ -445,6 +445,11 @@ def control(a, *, prepare=None):
         meta = load(run / 'meta.json')
         if not meta.get('session_id'):
             sys.exit('run has no session id')
+        if meta.get('role') == 'review':
+            from task_policy import load as load_policy
+            bound = load_policy()['review_model']
+            if bound and (engine, meta.get('reported_model')) != ('codex', bound):
+                sys.exit(f"codex-task: 这次审查最后跑的不是 Codex 的 {bound}（策略 review_model），不能续接；按策略重新开一轮审查")
         from task_engines import require
         from task_lifecycle import plan_send, task_lock
         same = dict(prepare=prepare, writable=meta.get('writable_roots', ()), engine=engine,

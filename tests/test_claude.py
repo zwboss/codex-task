@@ -157,16 +157,18 @@ class ClaudeTests(Harness):
         self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
         free = self.review_codex('free', 'instant look')                 # before the policy: another model
         policy = Path(self.env['CODEX_TASK_POLICY'])
-        policy.write_text(json.dumps(dict(review_phrases=[RULE.strip()], review_model='gpt-6.2-sol', design_model='astra')))
-        for flags in (['--engine', 'claude'], ['--model', 'claude-test'], ['--model', 'gpt-6.2-other'],
-                      ['--model', 'gpt-6.2-astra'], ['--model', 'GPT-6.2-SOL']):  # an independent design is not a review
+        # the house's reviewer differs from the built-in default, and reviews are limited to two rounds
+        policy.write_text(json.dumps(dict(review_phrases=[RULE.strip()], review_model='gpt-6.2-house', design_model='astra',
+                                          review_rounds=2)))
+        for flags in (['--engine', 'claude'], ['--model', 'claude-test'], ['--model', 'gpt-6.2-sol'],
+                      ['--model', 'gpt-6.2-astra'], ['--model', 'GPT-6.2-HOUSE']):  # an independent design is not a review
             p = self.run_cli('start', '--task', 'bound', '--new', *flags, '--role', 'review', '--readonly', '--cwd',
                              self.work, '--prompt-file', self.prompt_file('look' + RULE))
             self.assertNotEqual(p.returncode, 0, (flags, p.stdout))
             self.assertIn('review_model', p.stderr)
         run = self.review_codex('bound', 'instant look')                  # no --model: the house's reviewer
         record = self.attest(run)
-        self.assertEqual((record['engine'], record['model'], record['effort']), ('codex', 'gpt-6.2-sol', 'high'))
+        self.assertEqual((record['engine'], record['model'], record['effort']), ('codex', 'gpt-6.2-house', 'high'))
         p = self.run_cli('send', free, 'instant and one more')            # the old review cannot be continued
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('review_model', p.stderr)
@@ -176,17 +178,20 @@ class ClaudeTests(Harness):
         p = self.run_cli('start', '--engine', 'codex', '--task', 'explicit', '--new', '--role', 'review', '--readonly',
                          '--cwd', self.work, '--prompt-file', self.prompt_file('instant look' + RULE))
         self.assertEqual(p.returncode, 0, p.stderr)                       # --engine codex alone gets the reviewer too
+        explicit = Path(json.loads(p.stdout.splitlines()[0])['run'])
+        self.wait(explicit)
+        self.assertEqual(self.attest(explicit)['model'], 'gpt-6.2-house')
         first = self.review_codex('rounds', 'instant one')
         (self.work / 'reported-model').write_text('gpt-6.2-other')          # the server runs something else
         p = self.run_cli('start', '--task', 'rounds', '--role', 'review', '--readonly', '--cwd', self.work,
                          '--prompt-file', self.prompt_file('instant look' + RULE))
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn('not gpt-6.2-sol', p.stdout + p.stderr)
+        self.assertIn('not gpt-6.2-house', p.stdout + p.stderr)
         p = self.run_cli('send', first, 'instant and one more')           # a continued review is bound as well
         self.assertNotEqual(p.returncode, 0)
         (self.work / 'reported-model').unlink()
-        second = self.review_codex('rounds', 'instant two', new=False)    # the refused start was not a round
-        self.assertEqual(self.attest(second)['model'], 'gpt-6.2-sol')
+        second = self.review_codex('rounds', 'instant two', new=False)    # the refused start was not a round (two allowed)
+        self.assertEqual(self.attest(second)['model'], 'gpt-6.2-house')
         (self.work / 'reroute-to').write_text('gpt-6.2-other')             # switched in the middle of the turn
         p = self.run_cli('start', '--task', 'rerouted', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
                          '--prompt-file', self.prompt_file('instant look' + RULE))
