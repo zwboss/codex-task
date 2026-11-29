@@ -167,7 +167,9 @@ def plan_start(runs, name, role, new, confirm=False, max_rounds=None, location=N
     if role == 'work' and busy:
         raise TaskError(f'task {name} is busy (running: {", ".join(busy)}); use send to steer it')
     if role == 'review':
-        reviews = [(r, m) for r, m in history if m.get('role') == 'review']
+        # a review that failed before the server gave it a session (a refused model, say) is not a round
+        reviews = [(r, m) for r, m in history if m.get('role') == 'review'
+                   and (m.get('session_id') or m.get('status') not in ('failed', 'rejected'))]
         rounds = {m.get('session_id') or r.name for r, m in reviews if not m.get('confirm')}
         confirms = [r.name for r, m in reviews if m.get('confirm')]
         if max_rounds is None:

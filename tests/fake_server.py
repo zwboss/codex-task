@@ -117,6 +117,9 @@ while True:
     emit(id=req['id'], result=result)
     if method == 'turn/start':
         event('turn/started', turn=dict(id=active))
+        if Path('reroute-to').exists():  # tests: the server switches models in the middle of the turn
+            event('model/rerouted', turnId=active, fromModel='x', toModel=Path('reroute-to').read_text().strip(),
+                  reason='highRiskCyberActivity')
         if message == 'delayed echo':
             time.sleep(2.2)
         if not message.startswith('noecho'):

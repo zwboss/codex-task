@@ -236,6 +236,12 @@ class Server:
                 self.check_user_item(p['turn']['id'], item)
         if method == 'thread/closed' and self.turn:
             raise RuntimeError('thread closed during active turn')
+        if method == 'model/rerouted':
+            self.state(self.meta['status'], reported_model=p.get('toModel'),
+                       rerouted=self.meta.get('rerouted', []) + [dict(p, _recorded_unix=time.time())])
+            if self.meta.get('required_model') and p.get('toModel') != self.meta['required_model']:
+                raise RuntimeError(f"app-server switched to model {p.get('toModel')}, not {self.meta['required_model']} "
+                                   '(policy review_model)')
         if method == 'error' and p['turnId'] == self.turn and not p['willRetry']:
             self.reason = p['error']
             self.terminal_deadline = time.monotonic() + 30

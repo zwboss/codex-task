@@ -173,14 +173,30 @@ class ClaudeTests(Harness):
         p = self.run_cli('start', '--task', 'design', '--new', '--model', 'gpt-6.2-astra', '--readonly', '--cwd',
                          self.work, '--prompt-file', self.prompt_file('instant design'))
         self.assertEqual(p.returncode, 0, p.stderr)                       # an independent design runs as before
+        p = self.run_cli('start', '--engine', 'codex', '--task', 'explicit', '--new', '--role', 'review', '--readonly',
+                         '--cwd', self.work, '--prompt-file', self.prompt_file('instant look' + RULE))
+        self.assertEqual(p.returncode, 0, p.stderr)                       # --engine codex alone gets the reviewer too
+        first = self.review_codex('rounds', 'instant one')
         (self.work / 'reported-model').write_text('gpt-6.2-other')          # the server runs something else
-        p = self.run_cli('start', '--task', 'swapped', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+        p = self.run_cli('start', '--task', 'rounds', '--role', 'review', '--readonly', '--cwd', self.work,
                          '--prompt-file', self.prompt_file('instant look' + RULE))
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('not gpt-6.2-sol', p.stdout + p.stderr)
+        p = self.run_cli('send', first, 'instant and one more')           # a continued review is bound as well
+        self.assertNotEqual(p.returncode, 0)
+        (self.work / 'reported-model').unlink()
+        second = self.review_codex('rounds', 'instant two', new=False)    # the refused start was not a round
+        self.assertEqual(self.attest(second)['model'], 'gpt-6.2-sol')
+        (self.work / 'reroute-to').write_text('gpt-6.2-other')             # switched in the middle of the turn
+        p = self.run_cli('start', '--task', 'rerouted', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+                         '--prompt-file', self.prompt_file('instant look' + RULE))
+        run = Path(json.loads(p.stdout.splitlines()[0])['run'])
+        self.wait(run, 1)
+        self.assertIn('switched to model gpt-6.2-other', self.meta(run)['reason'])
+        (self.work / 'reroute-to').unlink()
 
-    def review_codex(self, task, prompt):
-        p = self.run_cli('start', '--task', task, '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+    def review_codex(self, task, prompt, new=True):
+        p = self.run_cli('start', '--task', task, *(['--new'] if new else []), '--role', 'review', '--readonly', '--cwd', self.work,
                          '--prompt-file', self.prompt_file(prompt + RULE), *(['--model', 'gpt-6.2-other'] if task == 'free' else []))
         self.assertEqual(p.returncode, 0, p.stderr)
         run = Path(json.loads(p.stdout.splitlines()[0])['run'])

@@ -111,7 +111,7 @@ Gemini 和 Claude 的运行放在 `.engines/gemini/`、`.engines/claude/` 下（
 
 ## 策略文件
 
-新键只在必要时加：旧版本遇到未知键会拒绝运行，所以加了新键的版本要在每台机器上都装好以后，才能在策略文件里写这个键。`review_model` 就是这样加的：设了以后，`--role review` 不写 `--model` 就用这个模型，写了别的引擎或模型启动前拒绝；Codex 服务端报告的模型和它不一致时运行失败；不是这个模型的旧审查不能再 `send` 或续接。独立方案不是审查，用 `--readonly`、不加 `--role review`，不受它限制，也不占审查轮数、不出审查回执。`attest` 的 `model`、`effort` 是服务端报告的实际值。审查任务单的句子（`review_phrases`、`confirm_phrase`）对所有引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
+新键只在必要时加：旧版本遇到未知键会拒绝运行，所以加了新键的版本要在每台机器上都装好以后，才能在策略文件里写这个键。`review_model` 就是这样加的：设了以后，`--role review` 不写 `--model` 就用这个模型，写了别的引擎或模型启动前拒绝；Codex 服务端报告的模型和它不一致、或者运行中改道到别的模型（`model/rerouted`）时运行失败，这样失败、没拿到会话的启动不占审查轮数；续接审查同样受约束，服务端没报告过模型或报告的不是这个模型的旧审查不能再 `send` 或续接。独立方案不是审查，用 `--readonly`、不加 `--role review`，不受它限制，也不占审查轮数、不出审查回执。`attest` 的 `model`、`effort` 是服务端报告的实际值，没报告就是空（Claude 不报告推理强度）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对所有引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
 
 ## agy-ask
 

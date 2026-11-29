@@ -189,8 +189,7 @@ def attest_command(a):
         exit_code=int(code) if code not in (None, '') else None, session_id=meta.get('session_id'),
         repo=meta.get('repo_key'), git_common_dir=common, head=(after or {}).get('head'),
         files=files, tainted=tainted, started_unix=meta.get('started_unix'), ended_unix=meta.get('ended_unix'),
-        engine=engine_of(meta), model=meta.get('reported_model') or meta.get('model'),
-        effort=meta.get('reported_reasoning_effort') or meta.get('effort'),
+        engine=engine_of(meta), model=meta.get('reported_model'), effort=meta.get('reported_reasoning_effort'),
     ), ensure_ascii=False, indent=1))
 
 
@@ -201,7 +200,7 @@ def start_run(a, *, prepare=None):
 
     policy = load_policy()
     bound = a.role == 'review' and policy['review_model']   # the house names the reviewer
-    engine, model = choose(a.engine, a.model or (bound if bound and not a.engine else None), DEFAULT_MODEL)
+    engine, model = choose(a.engine, a.model or (bound if bound and a.engine in (None, 'codex') else None), DEFAULT_MODEL)
     effort = (a.effort or DEFAULT_EFFORT) if engine == 'codex' else a.effort
     if engine == 'codex' and policy['effort'] and effort != policy['effort']:  # checked first, before anything is read or started
         sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {effort}")
@@ -239,7 +238,7 @@ def start_run(a, *, prepare=None):
         # The reviewer is fixed by the house: a review by another engine or model is not the review asked for. An
         # independent design is not a review: it runs with --readonly and without --role review.
         sys.exit(f"codex-task: 审查一律用 Codex 的 {bound}（策略 review_model），不接受 {engine} 的 {model or '默认模型'}；"
-                 '去掉 --engine 和 --model 即可。独立方案不是审查：用 --readonly，不加 --role review')
+                 '去掉 --engine 和 --model、保留 --readonly 即可。独立方案不是审查：用 --readonly，不加 --role review')
     if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
         # An independent design sees only the user's words and background, never the caller's draft.
         found = [w for w in policy['draft_markers'] if w in prompt]
@@ -405,7 +404,7 @@ def control(a, *, prepare=None):
     if a.cmd == 'send' and meta.get('role') == 'review':
         from task_policy import load as load_policy
         bound = load_policy()['review_model']
-        if bound and (engine, meta.get('reported_model') or meta.get('model')) != ('codex', bound):
+        if bound and (engine, meta.get('reported_model')) != ('codex', bound):
             sys.exit(f"codex-task: 这次审查用的不是 Codex 的 {bound}（策略 review_model），不能再给它发消息或续接；"
                      '按策略重新开一轮审查')
     if mode == 'send':
@@ -456,9 +455,11 @@ def control(a, *, prepare=None):
         runs = root(RUNS, engine)
         with task_lock(runs, meta['task']):
             plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine != 'codex' else {}))
+            from task_policy import load as load_policy
+            bound = load_policy()['review_model'] if meta.get('role') == 'review' else None
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
                           meta.get('label'), meta.get('readonly', False), task=meta['task'], role=meta.get('role'),
-                          **same)
+                          required_model=bound or None, **same)
     ack = run / ('ack-' + path.name)
     deadline = time.monotonic() + 120
     while not ack.exists():

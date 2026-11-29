@@ -165,7 +165,7 @@ class Driver:
             self.confined = True
             self.state('running', started=True, session_id=self.session, input_observed=True,
                        first_user_message_sha256=None, reported_model=e.get('model') or self.meta.get('model'),
-                       reported_reasoning_effort=self.meta.get('effort'),
+                       reported_reasoning_effort=None,  # the CLI does not report it
                        reported_sandbox=f"tools={','.join(e.get('tools') or [])};permission={e.get('permissionMode')}")
         elif not self.confined and kind in ('assistant', 'user', 'result'):
             self.kill('confinement')
