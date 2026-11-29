@@ -1,19 +1,25 @@
-"""Which model backend a run uses, what each one can do, and how readers see Gemini's neutral events.
+"""Which model backend a run uses, what each one can do, and how readers see the neutral events of the engines
+that are not Codex (Gemini, Claude).
 
-A run's engine is fixed at start (meta.json `engine`; records without it are Codex). Gemini runs live under
-<runs>/.engines/gemini/, so a task name has a separate history per engine and an older codex-task that scans
-<runs>/*/meta.json never mistakes them for Codex runs.
+A run's engine is fixed at start (meta.json `engine`; records without it are Codex). Gemini and Claude runs live
+under <runs>/.engines/<engine>/, so a task name has a separate history per engine and an older codex-task that
+scans <runs>/*/meta.json never mistakes them for Codex runs.
 """
 import os
 import shutil
 from pathlib import Path
 
-ENGINES = ('codex', 'gemini')
+ENGINES = ('codex', 'gemini', 'claude')
 CAPABILITIES = {
-    'codex': dict(write=True, fork=True, steer=True, queue=True, interrupt=True, rollover=True, archive=True, attest=True),
+    'codex': dict(write=True, fork=True, steer=True, queue=True, interrupt=True, rollover=True, archive=True, attest=True,
+                  roles=('work', 'review')),
     'gemini': dict(write=False, fork=False, steer=False, queue=True, interrupt=True, rollover=False, archive=False,
-                   attest=False),
+                   attest=False, roles=('work', 'review')),
+    # one read-only review per run, each in a new session: no messages, no continuation
+    'claude': dict(write=False, fork=False, steer=False, queue=False, interrupt=True, rollover=False, archive=False,
+                   attest=True, roles=('review',)),
 }
+IMPLIED = (('gemini-', 'gemini'), ('claude-', 'claude'))   # a model name that names its engine
 
 
 class EngineError(SystemExit):
@@ -36,18 +42,28 @@ def root(runs, engine):
 
 
 def roots(runs, which):
-    """Run roots for a --engine filter: codex, gemini or all."""
+    """Run roots for a --engine filter: an engine, or all."""
     return [root(runs, e) for e in (ENGINES if which == 'all' else (which,))]
 
 
+def default_model(engine, default_codex_model):
+    if engine == 'gemini':
+        from task_gemini import DEFAULT_MODEL
+        return DEFAULT_MODEL
+    if engine == 'claude':
+        from task_claude import DEFAULT_MODEL
+        return DEFAULT_MODEL
+    return default_codex_model
+
+
 def choose(engine, model, default_codex_model):
-    """(engine, model) from --engine and --model. A model named gemini-* implies Gemini; a contradiction is refused."""
-    from task_gemini import DEFAULT_MODEL
-    implied = 'gemini' if model and model.startswith('gemini-') else None
+    """(engine, model) from --engine and --model. A model named gemini-* implies Gemini, claude-* implies Claude; a
+    contradiction is refused."""
+    implied = next((e for prefix, e in IMPLIED if model and model.startswith(prefix)), None)
     if engine and implied and engine != implied:
         raise EngineError('UNSUPPORTED', f'--engine {engine} cannot run model {model}')
     engine = engine or implied or 'codex'
-    return engine, model or (DEFAULT_MODEL if engine == 'gemini' else default_codex_model)
+    return engine, model or default_model(engine, default_codex_model)
 
 
 def agy_binary():
@@ -61,8 +77,27 @@ def agy_binary():
     return shutil.which('agy')
 
 
+def claude_binary():
+    """The Claude Code CLI, or None. CLAUDE_BIN, when set, must be the one."""
+    if os.environ.get('CLAUDE_BIN'):
+        p = os.environ['CLAUDE_BIN']
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else None
+    local = Path.home() / '.local/bin/claude'
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which('claude')
+
+
 def require(engine, codex_binary):
-    """The engine's CLI path; ENGINE_NOT_FOUND (exit 3) without it. Nothing about the other engine is touched."""
+    """The engine's CLI path; ENGINE_NOT_FOUND (exit 3) without it. Nothing about the other engines is touched."""
+    if engine == 'claude':
+        path = claude_binary()
+        if not path:
+            where = f'CLAUDE_BIN={os.environ["CLAUDE_BIN"]} is not an executable' if os.environ.get('CLAUDE_BIN') else \
+                'no claude in ~/.local/bin or PATH'
+            raise EngineError('ENGINE_NOT_FOUND', f'Claude Code CLI not found ({where}); install it and log in once '
+                              'with `claude`. Other engines are not affected.', 3)
+        return path
     if engine == 'codex':
         if os.path.isfile(codex_binary) and os.access(codex_binary, os.X_OK):
             return codex_binary
@@ -79,10 +114,9 @@ def require(engine, codex_binary):
 
 def describe(codex_binary):
     """What `codex-task engines` prints: capabilities and whether each CLI is installed (no login probe)."""
-    from task_gemini import DEFAULT_MODEL
-    found = dict(codex=codex_binary if os.access(codex_binary, os.X_OK) else None, gemini=agy_binary())
-    models = dict(codex=None, gemini=DEFAULT_MODEL)
-    return {e: dict(capabilities=CAPABILITIES[e], binary=found[e], default_model=models[e]) for e in ENGINES}
+    found = dict(codex=codex_binary if os.access(codex_binary, os.X_OK) else None, gemini=agy_binary(),
+                 claude=claude_binary())
+    return {e: dict(capabilities=CAPABILITIES[e], binary=found[e], default_model=default_model(e, None)) for e in ENGINES}
 
 
 def view(obj):

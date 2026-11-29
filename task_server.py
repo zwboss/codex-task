@@ -396,6 +396,9 @@ def worker(run, admit, finish_snapshot):
         if meta.get('engine') == 'gemini':
             from task_gemini import Driver
             server = Driver(run, meta, events)
+        elif meta.get('engine') == 'claude':
+            from task_claude import Driver
+            server = Driver(run, meta, events)
         else:
             proc = subprocess.Popen(meta['cmd'], cwd=meta['cwd'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             meta['server_pid'] = proc.pid

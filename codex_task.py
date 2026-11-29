@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Run and steer background model tasks: Codex (a private app-server connection) or Gemini (--engine gemini,
-the Antigravity CLI, always read-only).
+"""Run and steer background model tasks: Codex (a private app-server connection), Gemini (--engine gemini, the
+Antigravity CLI, always read-only) or Claude (--engine claude, the Claude Code CLI: read-only reviews, each round
+a new session, attested like Codex reviews).
 
 start reads a prompt file. send accepts text or --message-file. Runs finish
 automatically after their last turn. Sending to a finished run creates a linked
@@ -164,9 +165,10 @@ def attest_command(a):
     from task_engines import EngineError, engine_of
     run = run_dir(a.run)
     meta = load(run / 'meta.json')
-    if engine_of(meta) != 'codex':
-        raise EngineError('UNSUPPORTED', f'attest records Codex runs only; a {engine_of(meta)} run is not review '
-                          'evidence for a commit')
+    from task_engines import CAPABILITIES
+    if not CAPABILITIES[engine_of(meta)]['attest']:
+        raise EngineError('UNSUPPORTED', f'attest records Codex and Claude runs only; a {engine_of(meta)} run is not '
+                          'review evidence for a commit')
     before = load(run / 'before.json') if (run / 'before.json').exists() else None
     after = load(run / 'after.json') if (run / 'after.json').exists() else None
     code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
@@ -187,6 +189,7 @@ def attest_command(a):
         exit_code=int(code) if code not in (None, '') else None, session_id=meta.get('session_id'),
         repo=meta.get('repo_key'), git_common_dir=common, head=(after or {}).get('head'),
         files=files, tainted=tainted, started_unix=meta.get('started_unix'), ended_unix=meta.get('ended_unix'),
+        engine=engine_of(meta),
     ), ensure_ascii=False, indent=1))
 
 
@@ -200,11 +203,14 @@ def start_run(a, *, prepare=None):
     effort = (a.effort or DEFAULT_EFFORT) if engine == 'codex' else a.effort
     if engine == 'codex' and policy['effort'] and effort != policy['effort']:  # checked first, before anything is read or started
         sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {effort}")
-    if engine == 'gemini':
+    if engine in ('gemini', 'claude'):
         for flag, given in (('--fork', a.fork), ('--add-dir', a.add_dir), ('--allow-concurrent', a.allow_concurrent)):
             if given:
-                raise EngineError('UNSUPPORTED', f'Gemini runs are read-only and cannot fork: {flag} is refused '
-                                  '(see `codex-task engines`)')
+                raise EngineError('UNSUPPORTED', f'{engine.capitalize()} runs are read-only and cannot fork: {flag} is '
+                                  'refused (see `codex-task engines`)')
+    if engine == 'claude' and a.role != 'review':
+        raise EngineError('UNSUPPORTED', 'the Claude engine runs read-only reviews only: pass --role review --readonly '
+                          '(see `codex-task engines`)')
     binary = require(engine, CODEX)
     if engine == 'codex' and policy['max_concurrent']:
         # The limit is for local build and test load: read-only Gemini runs neither count nor are limited.
@@ -224,7 +230,7 @@ def start_run(a, *, prepare=None):
     if not prompt.strip():
         sys.exit('empty prompt')
     name = check_name(a.task)
-    readonly = a.readonly or engine == 'gemini'
+    readonly = a.readonly or engine in ('gemini', 'claude')
     if a.role == 'review' and not readonly:
         sys.exit('codex-task: --role review requires --readonly')
     if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
@@ -262,7 +268,7 @@ def start_run(a, *, prepare=None):
             sys.exit(f"codex-task: {policy['design_model']} 的独立方案要从全新会话开始，不能分叉已有会话")
         fork = fork_source(RUNS, a.fork)
     runs = engine_root(RUNS, engine)
-    gemini = dict(location=lambda sid: 'active', share=lambda run, meta: None) if engine == 'gemini' else {}
+    gemini = dict(location=lambda sid: 'active', share=lambda run, meta: None) if engine != 'codex' else {}
     with task_lock(runs, name):
         resume, parent, prefix = plan_start(runs, name, a.role, a.new, a.confirm, policy['review_rounds'], **gemini)
         return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
@@ -301,6 +307,9 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                 started_unix=time.time(), git=bool(root), status='starting')
     if engine == 'codex':
         meta.update(cmd=[binary or CODEX, 'app-server', '--listen', 'stdio://'], **sandbox_settings(writable))
+    elif engine == 'claude':
+        from task_claude import PERMISSION_MODE, TOOLS
+        meta.update(engine=engine, cmd=[binary], sandbox=f"tools={','.join(TOOLS)};permission={PERMISSION_MODE};new-session")
     else:
         meta.update(engine=engine, cmd=[binary], sandbox='plan+sandbox+snapshot')
     if readonly:
@@ -397,6 +406,9 @@ def control(a, *, prepare=None):
         else:
             if 'status' not in meta:
                 sys.exit('this active legacy run has no control channel')
+            if mode in ('send', 'queue', 'replace') and not CAPABILITIES[engine]['queue']:
+                raise EngineError('UNSUPPORTED', f'a {engine} run takes no messages: each review round is a new session '
+                                  '(start another round instead)')
             if mode == 'send' and not CAPABILITIES[engine]['steer']:
                 raise EngineError('UNSUPPORTED', f'{engine} cannot take a message during a turn: use --queue (after '
                                   'this turn) or --interrupt (end this turn and start one with this message)')
@@ -408,6 +420,9 @@ def control(a, *, prepare=None):
     if path is None:
         if a.cmd != 'send':
             sys.exit('run already finished')
+        if not CAPABILITIES[engine]['queue']:
+            raise EngineError('UNSUPPORTED', f'a {engine} run cannot be continued: each review round is a new session '
+                              '(start another round instead)')
         deadline = time.monotonic() + 630
         while not (run / 'exit_code').exists():
             if time.monotonic() >= deadline:
@@ -425,7 +440,7 @@ def control(a, *, prepare=None):
                           meta.get('label'), meta.get('readonly', False), **same)
         runs = root(RUNS, engine)
         with task_lock(runs, meta['task']):
-            plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine == 'gemini' else {}))
+            plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine != 'codex' else {}))
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
                           meta.get('label'), meta.get('readonly', False), task=meta['task'], role=meta.get('role'),
                           **same)
@@ -623,7 +638,7 @@ def tasks_command(a):
     from task_engines import ENGINES, root
     from task_lifecycle import task_table
     for engine in (ENGINES if a.engine == 'all' else (a.engine,)):
-        location = (lambda sid: 'active') if engine == 'gemini' else None
+        location = (lambda sid: 'active') if engine != 'codex' else None
         for name, r in task_table(root(RUNS, engine), location=location):
             print(name, r['state'], f"runs={r['runs']}", f"sessions={r['active_sessions']}+{r['archived_sessions']}archived",
                   time.strftime('%m-%d %H:%M', time.localtime(r['last'])),
@@ -633,9 +648,9 @@ def tasks_command(a):
 def close_command(a):
     from task_engines import root
     from task_lifecycle import TaskError, check_name, close, run_active, runs_of, task_dir
-    if a.engine == 'gemini':
-        # Nothing to archive: agy keeps its own conversations. The task just stops being continued.
-        runs = root(RUNS, 'gemini')
+    if a.engine != 'codex':
+        # Nothing to archive: the CLI keeps its own conversations. The task just stops being continued.
+        runs = root(RUNS, a.engine)
         history = runs_of(runs, check_name(a.task))
         if not history:
             raise TaskError(f'unknown task {a.task}')
@@ -699,7 +714,7 @@ def positive_int(value):
 
 
 def add_engine_filter(parser):
-    parser.add_argument('--engine', choices=('codex', 'gemini', 'all'), default='codex',
+    parser.add_argument('--engine', choices=('codex', 'gemini', 'claude', 'all'), default='codex',
                         help='which engine\'s runs (default codex)')
 
 
@@ -741,11 +756,12 @@ def main(argv=None):
                             'the source session is left as it is')
         s.add_argument('--role', choices=('work', 'review'), default='work',
                        help='review always gets a fresh session and is archived after it ends (needs --readonly)')
-        s.add_argument('--engine', choices=('codex', 'gemini'),
-                       help='model backend (default codex; a --model named gemini-* implies gemini); gemini runs are '
-                            'read-only and have their own task history')
-        s.add_argument('--model', help=f'default: {DEFAULT_MODEL} on codex, the engine default on gemini')
-        s.add_argument('--effort', help=f'default: {DEFAULT_EFFORT} on codex; on gemini only passed when given')
+        s.add_argument('--engine', choices=('codex', 'gemini', 'claude'),
+                       help='model backend (default codex; a --model named gemini-* or claude-* implies that engine); '
+                            'gemini runs are read-only, claude runs are read-only reviews (--role review), each its '
+                            'own task history')
+        s.add_argument('--model', help=f'default: {DEFAULT_MODEL} on codex, the engine default on gemini and claude')
+        s.add_argument('--effort', help=f'default: {DEFAULT_EFFORT} on codex; on gemini and claude only passed when given')
         s.add_argument('--label', help='searchable task label, inherited by send continuations')
         s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
         s.add_argument('--add-dir', action='append', metavar='DIR',
@@ -831,7 +847,7 @@ def main(argv=None):
     if selected is None or selected == 'close':
         p = sub.add_parser('close', help='mark a task finished and archive all its sessions')
         p.add_argument('task')
-        p.add_argument('--engine', choices=('codex', 'gemini'), default='codex', help='whose history of the task')
+        p.add_argument('--engine', choices=('codex', 'gemini', 'claude'), default='codex', help='whose history of the task')
         p.set_defaults(func=close_command)
     if selected is None or selected == 'sweep':
         p = sub.add_parser('sweep', help='archive finished review, closed and idle sessions (dry run unless --apply)')

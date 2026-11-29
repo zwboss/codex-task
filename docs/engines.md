@@ -1,52 +1,55 @@
-# 两个引擎：Codex 和 Gemini
+# 三个引擎：Codex、Gemini 和 Claude
 
-`codex-task` 用同一套命令驱动两个模型后端：Codex（`codex app-server`）和 Gemini（Antigravity CLI `agy`）。一次运行属于哪个引擎由启动时决定，之后的 `send`、`watch`、`wait`、`progress`、`report`、`audit` 只认运行目录，不用再写引擎。
+`codex-task` 用同一套命令驱动三个模型后端：Codex（`codex app-server`）、Gemini（Antigravity CLI `agy`）和 Claude（Claude Code CLI `claude`，只做只读审查）。一次运行属于哪个引擎由启动时决定，之后的 `send`、`watch`、`wait`、`progress`、`report`、`audit` 只认运行目录，不用再写引擎。
 
 ## 选引擎
 
 ```bash
 codex-task start --engine gemini --task cache-plan --new --cwd "$repo" --prompt-file brief.md --watch --cursor claude
 codex-task start --model gemini-4-neon-xhigh --task cache-plan --new ...   # 模型名以 gemini- 开头时自动选 Gemini
+codex-task start --engine claude --task pr-42 --new --role review --readonly --cwd "$repo" --prompt-file review.md
+codex-task start --model claude-opus-5-5 --task pr-42 --role review ...     # 模型名以 claude- 开头时自动选 Claude
 codex-task start --task fix-login --new ...                                # 不写就是 Codex，旧用法不变
 codex-task engines                                                          # 每个引擎能做什么（JSON），不需要装任何 CLI
 ```
 
-`--engine` 和 `--model` 矛盾（如 `--engine codex --model gemini-4-neon-high`）时启动前报错。`--effort` 只在显式给出时传给 Gemini；不写时 Codex 仍取 `high`，策略里的 `effort` 只约束 Codex。
+`--engine` 和 `--model` 矛盾（如 `--engine codex --model gemini-4-neon-high`）时启动前报错。`--effort` 只在显式给出时传给 Gemini 和 Claude（Claude 接受 low、medium、high、xhigh、max）；不写时 Codex 仍取 `high`，策略里的 `effort` 只约束 Codex。Claude 不写 `--model` 时用 CLI 自己的默认模型，实际用的模型记在 `reported_model`。
 
 ## 同一个任务名，两段独立历史
 
-任务按 `(引擎, 任务名)` 区分：同名任务在 Codex 和 Gemini 上各有自己的会话、`--new` 判断、忙碌检查和审查轮数。独立方案正好用到这一点：
+任务按 `(引擎, 任务名)` 区分：同名任务在每个引擎上各有自己的会话、`--new` 判断、忙碌检查和审查轮数。独立方案正好用到这一点：
 
 ```bash
 codex-task start --engine gemini --task cache-plan --new --cwd "$repo" --prompt-file brief.md --watch --cursor gemini
 codex-task start --task cache-plan --new --model "$design_model" --role review --readonly --cwd "$repo" --prompt-file brief.md --watch --cursor codex
 ```
 
-两个引擎之间不传任何内容：换引擎不会把另一个模型的回答带进交接。
+引擎之间不传任何内容：换引擎不会把另一个模型的回答带进交接。
 
 ## 能力和做不到时的表现
 
-| 操作 | Codex | Gemini |
-|---|---|---|
-| 写文件 | work 默认可写 | 永远只读；`--add-dir`、`--allow-concurrent` 之类的写意图在启动前拒绝 |
-| `--role review --readonly` | 每次新会话 | 每次新会话、新快照；审查任务单的句子检查照旧 |
-| 续接（同名 `start`、结束后 `send`） | 同一线程 | 同一对话（`--conversation`），每轮重新导出快照，所以看得到最新的已跟踪改动 |
-| 运行中 `send` | 插话（steer） | 拒绝，提示改用 `--queue`（本轮结束后执行）或 `--interrupt`（结束本轮、带着这句话开下一轮） |
-| `--queue` / `--interrupt` / `stop` | 原生 | 排队持久化；中断和停止结束整个子进程组 |
-| `--fork` | 原生分叉 | 拒绝：agy 没有无界面的分叉 |
-| 上下文过半换会话 | 有 | 没有（agy 不报上下文大小），`progress` 显示 `unknown` |
-| `audit` | 全量命令审计 | 观察到的工具调用、被拒的动作、快照覆盖范围；真实仓库前后快照照样比对 |
-| `attest` | `codex-task-attest-v1` | 拒绝（非零退出）：Gemini 的运行不能当提交审查的证据 |
-| `close` / `sweep` | 归档 Codex 会话 | 只关本工具的记录、清掉遗留快照，不动 agy 自己的对话存储 |
+| 操作 | Codex | Gemini | Claude |
+|---|---|---|---|
+| 角色 | work、review | work、review | 只有 `--role review --readonly`；work 拒绝 |
+| 写文件 | work 默认可写 | 永远只读；`--add-dir`、`--allow-concurrent` 之类的写意图在启动前拒绝 | 只读审查：写工具关掉；`--add-dir`、`--allow-concurrent` 拒绝 |
+| `--role review --readonly` | 每次新会话 | 每次新会话、新快照；审查任务单的句子检查照旧 | 每轮一个全新会话（自己生成会话号），在真实工作目录里跑；句子检查、轮数限制照旧 |
+| 续接（同名 `start`、结束后 `send`） | 同一线程 | 同一对话（`--conversation`），每轮重新导出快照，所以看得到最新的已跟踪改动 | 拒绝：每轮审查都是新会话，从不 `--resume`、`--continue` |
+| 运行中 `send` | 插话（steer） | 拒绝，提示改用 `--queue`（本轮结束后执行）或 `--interrupt`（结束本轮、带着这句话开下一轮） | 拒绝，`--queue` 也拒绝 |
+| `--interrupt` / `stop` | 原生 | 排队持久化；中断和停止结束整个子进程组 | 结束整个子进程组 |
+| `--fork` | 原生分叉 | 拒绝：agy 没有无界面的分叉 | 拒绝 |
+| 上下文过半换会话 | 有 | 没有（agy 不报上下文大小），`progress` 显示 `unknown` | 不适用（一轮就结束） |
+| `audit` | 全量命令审计 | 观察到的工具调用、被拒的动作、快照覆盖范围；真实仓库前后快照照样比对 | 和 Codex 同一套：每条 Bash 命令按 Codex 的规则分析，真实仓库前后快照比对 |
+| `attest` | `codex-task-attest-v1` | 拒绝（非零退出）：Gemini 的运行不能当提交审查的证据 | `codex-task-attest-v1`，字段和含义与 Codex 相同，多一个 `engine` |
+| `close` / `sweep` | 归档 Codex 会话 | 只关本工具的记录、清掉遗留快照，不动 agy 自己的对话存储 | `close --engine claude` 只关本工具的记录 |
 
 错误信息以错误码开头（如 `codex-task: UNSUPPORTED: …`）；退出码 2 表示调用不对，3 表示环境不满足（带 `--watch` 时一律 2，回执的 `reason` 里有错误码）：
 
 | 错误 | 含义 |
 |---|---|
 | `UNSUPPORTED` | 这个引擎没有这项能力，`hint` 给出替代做法 |
-| `ENGINE_NOT_FOUND` | 没找到该引擎的 CLI（Gemini：`AGY_BIN`、`~/.local/bin/agy`、`PATH`） |
+| `ENGINE_NOT_FOUND` | 没找到该引擎的 CLI（Gemini：`AGY_BIN`、`~/.local/bin/agy`、`PATH`；Claude：`CLAUDE_BIN`、`~/.local/bin/claude`、`PATH`） |
 | `AUTH_REQUIRED` | CLI 在，但没登录（出现在运行的 `reason` 里） |
-| `CONFINEMENT_UNAVAILABLE` | 只读约束建立不起来（快照失败、沙箱起不来），这次不启动 |
+| `CONFINEMENT_UNAVAILABLE` | 只读约束建立不起来（快照失败、沙箱起不来；Claude 会话报出的工具、权限模式或会话号不对），这次不启动 |
 
 只用到一个引擎的机器不需要装另一个：查询类命令（`report`、`progress`、`wait`、`list`、回放 `watch`）只读本地记录，引擎代码按需加载。
 
@@ -66,6 +69,23 @@ agy -p <提示> --output-format stream-json --mode plan --sandbox --settings <�
 - **提示长度**：一条消息作为 `-p` 的参数传给 agy，Linux 上单个参数最多 128 KB，超过 120 KB 的消息启动前报错（请改成让它读文件）。
 - **前言**：提示前面加一段操作说明（只读、允许的命令）。想加自己的风格（语言、回答结构），写在 `~/.config/codex-task/gemini-preamble.md`，存在就接在操作说明后面。
 
+## Claude 怎么跑
+
+每个审查运行起一次 `claude -p`，任务单从标准输入给（不受单个参数长度限制）：
+
+```
+claude -p --output-format stream-json --verbose --tools Bash,Read,Grep,Glob --allowedTools Bash,Read,Grep,Glob
+       --disallowedTools Edit,Write,MultiEdit,NotebookEdit,Agent,Task --permission-mode dontAsk
+       --strict-mcp-config --session-id <新会话号> [--model <模型>] [--effort <强度>]
+```
+
+- **全新会话**：会话号由本工具生成，用 `--session-id` 交给 CLI，从不用 `--resume`、`--continue`；调用方会话留在环境里的变量（`CLAUDECODE`、`CLAUDE_CODE_SESSION_ID` 等）去掉再启动，审查会话拿不到调用方的任何上下文。两轮审查的会话号自然不同，同一任务的轮数和 `--confirm` 照策略限制。
+- **只读的两层**：
+  1. 启动时的约束：只开放 Bash、Read、Grep、Glob；写工具（Edit、Write、MultiEdit、NotebookEdit）和子代理（Agent、Task）禁用；不加载任何 MCP 服务；权限模式 `dontAsk`，没放行的一律拒绝、不弹问。会话的第一条 `init` 事件要核对：会话号是给它的那个、权限模式是 `dontAsk`、工具列表里没有写工具和 MCP 工具，没有 MCP 服务。任何一条不符就立刻结束进程，运行以 `CONFINEMENT_UNAVAILABLE` 失败，审查没有开始。
+  2. 事后审计：Bash 要能跑只读命令，也要能编译和跑测试（审查要找反例）。所以和 Codex 审查一样在真实工作目录里跑，用同一套代码做前后快照、逐条分析命令、判 `readonly_violation` 和 `attest` 的 `tainted`；写构建目录和临时目录按 Codex 审查现在的口径判。
+- **本机的钩子**：审查会话也会经过调用方机器上为 Claude Code 装的钩子。启动时设 `AGENT_KIT_EPHEMERAL=1`，装了 agent-kit 的机器把它当成临时会话：不当成等待登记的新窗口、不开收件、回复结束时的检查不卡它，写入类的安全拦截照旧。
+- **事件**：stream-json 的 `init`、`assistant`（文字、工具调用）、`user`（工具结果）、`result` 转成中立事件；Bash 的每条命令记成 `task/command`（成功、失败、被拒），其他工具记成 `task/tool`。上限 `CODEX_TASK_CLAUDE_TIMEOUT` 秒（默认 3600），到时结束进程组。
+
 ## 运行记录
 
 ```
@@ -80,18 +100,18 @@ $CODEX_TASK_RUNS/                     默认 ~/.local/state/codex-task/runs
            events.jsonl                中立事件：task/turn_started、task/message、task/command（结束时记一次，
                                        被拒的标 denied）、task/tool、task/notice、task/turn_completed（都带
                                        _recorded_unix）；progress、watch、audit 读的时候转成和 Codex 一样的形状
-           codex.log                   worker 日志（两个引擎同名）
+           codex.log                   worker 日志（各引擎同名）
            raw/turn-001.stdout.jsonl   agy 的原始输出，留作证据和升级后的核对
            result.md  exit_code
 ```
 
-Gemini 的运行放在 `.engines/` 下，旧版本的 codex-task 扫描 `runs/*/meta.json` 时看不到它们，回退版本不会把它们当 Codex 运行处理。`find`、`list`、`tasks` 默认只看 Codex，`--engine gemini` 或 `--engine all` 扩大范围；`close`、`sweep` 用 `--engine gemini` 处理 Gemini 的任务和遗留快照。
+Gemini 和 Claude 的运行放在 `.engines/gemini/`、`.engines/claude/` 下（每个运行的文件和上面一样，Claude 的原始输出在 `raw/turn-001.stdout.jsonl`），旧版本的 codex-task 扫描 `runs/*/meta.json` 时看不到它们，回退版本不会把它们当 Codex 运行处理。`find`、`list`、`tasks` 默认只看 Codex，`--engine gemini`、`--engine claude` 或 `--engine all` 扩大范围；`close` 用 `--engine <引擎>` 处理对应引擎的任务，`sweep --engine gemini` 清 Gemini 的遗留快照。
 
-机器的并发上限（策略 `max_concurrent`）只数 Codex 的运行：它管的是本地编译和跑测试的负载，Gemini 只读、本地几乎不耗资源，既不计入，也不受它限制。
+机器的并发上限（策略 `max_concurrent`）只数 Codex 的运行：它管的是本地编译和跑测试的负载，Gemini 只读、本地几乎不耗资源，既不计入，也不受它限制。Claude 的审查也不计入：一个任务最多两轮加一次确认，数量本来就有限。
 
 ## 策略文件
 
-格式不变，也不加新键（旧版本遇到未知键会拒绝运行，两台机器升级不同步时会出事）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对两个引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
+格式不变，也不加新键（旧版本遇到未知键会拒绝运行，两台机器升级不同步时会出事）。审查任务单的句子（`review_phrases`、`confirm_phrase`）对所有引擎的 `--role review` 都生效；`review_rounds` 按 `(引擎, 任务)` 计；`effort`、`design_model`、`sandbox`、`network_access`、`ops_root`、`deny_read`、`max_concurrent` 只管 Codex。
 
 ## agy-ask
 
@@ -108,12 +128,15 @@ Gemini 的运行放在 `.engines/` 下，旧版本的 codex-task 扫描 `runs/*/
 - 不加"一条命令同时起两份独立方案"的子命令：两份方案本来就是两个运行，各自要跟踪、各自可能失败，合成一条命令只会把其中一份的失败藏起来。
 - Gemini 的运行另放 `.engines/gemini/`，不和 Codex 平铺：保证回退到旧版本时不出错。
 - 非 git 目录改成先复制再给 agy（原来是原地打开）：只读约束不再依赖 agy 自己的沙箱。
+- Claude 引擎是新增的选项，不替代 Codex 和 Gemini，两者的行为、策略和默认值都不变。它只做只读审查，因为它要满足的是提交钩子认的审查回执：钩子只认 `codex-task attest` 的 `codex-task-attest-v1`，所以 Claude 的审查出字段和含义完全相同的回执，钩子不用改。
+- Claude 审查在真实工作目录里跑，不像 Gemini 那样用快照：审查要能编译、跑测试找反例，快照里做不到；只读靠关掉写工具（真约束）加和 Codex 同一套的事后审计。
 
 ## 测试
 
+- `tests/fake_claude.py`（`CLAUDE_BIN` 指过去）和 `tests/test_claude.py` 覆盖 Claude 引擎：选引擎（`--engine`、`claude-` 模型名、矛盾报错）、每轮全新会话（参数里只有 `--session-id`、没有续接参数，调用方的会话变量没传过去）、轮数和 `--confirm` 限制、约束核对不通过时不开始、工作区被写时判越界且 `attest` 的 `tainted` 为真、`attest` 的字段、做不到的事拒绝、没装 CLI、没登录。
 - `tests/fake_server.py` 照旧覆盖 Codex；新增 `tests/fake_agy.py`（`AGY_BIN` 指过去），按提示里的关键词演出：秒回、阻塞（测 watch、queue、interrupt、stop、并发上限）、命令被拒、空回答、没登录、崩溃、乱码、没有 result。
 - 快照：已暂存、未暂存、已删除、未跟踪的文件，子目录启动，无提交的仓库，非 git 目录，`.agents/` 钩子被去掉，导出失败时 agy 没被调用，结束后快照被删。
-- 隔离：同名任务两个引擎各自 `--new`；Gemini 的审查不占 Codex 的审查轮数；没有 agy 时 Codex 的全部测试照常通过；旧的 Codex 运行和旧的 agy-ask 目录照常能读。
+- 隔离：同名任务各引擎各自 `--new`；Gemini 的审查不占 Codex 的审查轮数；没有 agy 时 Codex 的全部测试照常通过；旧的 Codex 运行和旧的 agy-ask 目录照常能读。
 - 真实冒烟（`tests/smoke_gemini.py`，没装 agy 就跳过）：读出快照里的标记、续一轮、改动已跟踪文件后再续一轮看到新内容、被拒命令、中断。
 
 ## 分阶段

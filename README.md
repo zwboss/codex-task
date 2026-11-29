@@ -1,6 +1,6 @@
 # codex-task
 
-在后台跑模型任务的命令行工具，有两个引擎：Codex（默认）和 Gemini（`--engine gemini`，Antigravity CLI，只读）。一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
+在后台跑模型任务的命令行工具，有三个引擎：Codex（默认）、Gemini（`--engine gemini`，Antigravity CLI，只读）和 Claude（`--engine claude`，Claude Code CLI，只做只读审查，回执和 Codex 审查相同）。一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
 
 ## 环境要求
 
@@ -10,6 +10,7 @@
 - Python 3.10+、git（建议 2.31+）。
 - Codex CLI，已登录：`codex login`。按顺序查找 `CODEX_TASK_BINARY`、`~/.local/bin/codex`、`PATH` 中的 `codex`。
 - 用 Gemini 时还要 Antigravity CLI，已登录（交互运行一次 `agy`）。按顺序查找 `AGY_BIN`、`~/.local/bin/agy`、`PATH` 中的 `agy`。只用 Codex 的机器不用装。
+- 用 Claude 时还要 Claude Code CLI，已登录（交互运行一次 `claude`）。按顺序查找 `CLAUDE_BIN`、`~/.local/bin/claude`、`PATH` 中的 `claude`。
 
 ## 安装
 
@@ -61,9 +62,9 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 - 在 Codex 任务内部不能再启动或操控别的任务。
 - `--fork` 只用于新建的工作任务：审查每轮都是全新会话；策略里指定的独立方案模型也不能分叉。
 - 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改（Gemini 的默认模型见 `codex-task engines`）。
-- Gemini 只读、不能分叉、运行中不能插话（用 `--queue` 或 `--interrupt`）；做不到的事明确拒绝（`UNSUPPORTED`，退出码 2），没装它的 CLI 报 `ENGINE_NOT_FOUND`（退出码 3），都不影响 Codex。
+- Gemini 只读、不能分叉、运行中不能插话（用 `--queue` 或 `--interrupt`）；Claude 只做 `--role review --readonly`，每轮都是全新会话，不能续接、插话或分叉；做不到的事明确拒绝（`UNSUPPORTED`，退出码 2），没装它的 CLI 报 `ENGINE_NOT_FOUND`（退出码 3），都不影响 Codex。
 
-其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，两个引擎的能力差别、Gemini 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
+其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，各引擎的能力差别、Gemini 和 Claude 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
 
 ## 可选：策略文件
 

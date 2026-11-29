@@ -1,0 +1,166 @@
+"""The Claude engine (tests/fake_claude.py stands in for claude): read-only reviews, each round a new session,
+the confinement check, the same read-only audit as Codex, attest, and the refusals of what it does not do."""
+import hashlib
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from test_runner import CLI, ROOT, Harness
+
+RULE = ' 假设实现有错，专找反例'
+
+
+class ClaudeTests(Harness):
+    def setUp(self):
+        super().setUp()
+        self.tmp = self.base / 'tmp'
+        self.tmp.mkdir()
+        policy = self.base / 'policy.json'
+        policy.write_text(json.dumps(dict(review_phrases=[RULE.strip()], review_rounds=2, confirm_phrase='只审修复点')))
+        self.env.update(CLAUDE_BIN=str(ROOT / 'tests/fake_claude.py'), TMPDIR=str(self.tmp), CODEX_TASK_POLICY=str(policy),
+                        CLAUDECODE='1', CLAUDE_CODE_SESSION_ID='the-callers-session')
+        git = ['git', '-C', str(self.work)]
+        subprocess.run([*git, 'add', '-A'], check=True)
+        subprocess.run([*git, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], check=True)
+        (self.work / 'staged.py').write_text('print("change under review")\n')   # what a commit hook asks about
+        subprocess.run([*git, 'add', 'staged.py'], check=True)
+
+    def run_cli(self, *args):
+        return subprocess.run([*CLI, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+
+    def prompt_file(self, text):
+        file = self.base / ('prompt-' + str(time.monotonic_ns()))
+        file.write_text(text)
+        return file
+
+    def review(self, task, prompt, *flags, new=True, code=0):
+        p = self.run_cli('start', '--engine', 'claude', '--task', task, *(('--new',) if new else ()), '--role', 'review',
+                         '--readonly', *flags, '--cwd', self.work, '--prompt-file', self.prompt_file(prompt + RULE))
+        self.assertEqual(p.returncode == 0, code == 0, (p.stdout, p.stderr))   # a run refused at start fails start
+        run = Path(json.loads(p.stdout.splitlines()[0])['run'])
+        self.wait(run, code)
+        return run
+
+    def meta(self, run):
+        return json.loads((run / 'meta.json').read_text())
+
+    def calls(self):
+        path = self.tmp / 'claude-wire.jsonl'
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def attest(self, run):
+        p = self.run_cli('attest', run)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_a_review_is_a_new_confined_session_and_is_attested(self):
+        run = self.review('pr', 'look at the change')
+        self.assertEqual(run.parent, self.base / 'runs' / '.engines' / 'claude')
+        call = self.calls()[0]
+        argv = call['argv']
+        meta = self.meta(run)
+        self.assertEqual((meta['engine'], meta['role'], meta['readonly'], meta['status']), ('claude', 'review', True, 'done'))
+        self.assertEqual(argv[argv.index('--session-id') + 1], meta['session_id'])      # its own new session
+        for flag in ('--resume', '-r', '--continue', '-c', '--fork-session'):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[argv.index('--tools') + 1], 'Bash,Read,Grep,Glob')
+        self.assertIn('Write', argv[argv.index('--disallowedTools') + 1].split(','))
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'dontAsk')
+        self.assertIn('--strict-mcp-config', argv)
+        self.assertNotIn('--effort', argv)                                             # only passed when given
+        self.assertEqual(call['cwd'], str(self.work))
+        self.assertIn('look at the change', call['prompt'])
+        self.assertEqual(call['env'], dict(AGENT_KIT_EPHEMERAL='1', CLAUDECODE=None, CLAUDE_CODE_SESSION_ID=None,
+                                           CODEX_TASK_WORKER='1'))                      # nothing of the caller's session
+        self.assertIn('review: look at the change', (run / 'result.md').read_text())
+        self.assertFalse(meta['readonly_violation'])
+        record = self.attest(run)
+        self.assertEqual({k: record[k] for k in ('schema', 'engine', 'role', 'readonly', 'readonly_violation', 'status',
+                                                  'exit_code', 'tainted', 'confirm', 'task', 'session_id')},
+                         dict(schema='codex-task-attest-v1', engine='claude', role='review', readonly=True,
+                              readonly_violation=False, status='done', exit_code=0, tainted=False, confirm=False,
+                              task='pr', session_id=meta['session_id']))
+        self.assertEqual(record['files']['staged.py'], hashlib.sha256(b'print("change under review")\n').hexdigest())
+        self.assertTrue(record['head'] and record['git_common_dir'])
+        self.assertLess(record['started_unix'], record['ended_unix'])
+        events = [json.loads(x)['method'] for x in (run / 'events.jsonl').read_text().splitlines()]
+        self.assertIn('task/command', events)                                           # the audit saw its Bash command
+
+    def test_each_round_is_a_new_session_and_the_rounds_are_limited(self):
+        first = self.review('rounds', 'round one')
+        second = self.review('rounds', 'round two', new=False)
+        self.assertNotEqual(self.meta(first)['session_id'], self.meta(second)['session_id'])
+        self.assertIsNone(self.meta(second)['resumed_from'])
+        p = self.run_cli('start', '--engine', 'claude', '--task', 'rounds', '--role', 'review', '--readonly', '--cwd',
+                         self.work, '--prompt-file', self.prompt_file('round three' + RULE))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('already had 2 review rounds', p.stderr)
+        confirm = self.review('rounds', 'the fixes 只审修复点', '--confirm', new=False)
+        self.assertTrue(self.attest(confirm)['confirm'])
+        sessions = {self.meta(r)['session_id'] for r in (first, second, confirm)}
+        self.assertEqual(len(sessions), 3)
+        p = self.run_cli('start', '--engine', 'claude', '--task', 'brief', '--new', '--role', 'review', '--readonly',
+                         '--cwd', self.work, '--prompt-file', self.prompt_file('no rule sentence'))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('review brief must contain', p.stderr)
+
+    def test_a_session_that_is_not_confined_never_works(self):
+        run = self.review('leak', 'leaky', code=1)
+        meta = self.meta(run)
+        self.assertEqual(meta['status'], 'failed')
+        self.assertIn('CONFINEMENT_UNAVAILABLE', meta['reason'])
+        self.assertIn('Write', meta['reason'])
+        methods = [json.loads(x)['method'] for x in (run / 'events.jsonl').read_text().splitlines()]
+        self.assertNotIn('task/message', methods)
+        p = self.run_cli('attest', run)
+        record = json.loads(p.stdout)
+        self.assertEqual((record['status'], record['exit_code']), ('failed', 1))      # a failed run is not evidence
+
+    def test_a_write_in_the_workspace_is_a_violation(self):
+        run = self.review('writer', 'writes')
+        self.assertTrue(self.meta(run)['readonly_violation'])
+        record = self.attest(run)
+        self.assertEqual((record['readonly_violation'], record['tainted']), (True, True))
+        self.assertEqual(record['files']['existing'], hashlib.sha256(b'changed\n').hexdigest())
+
+    def test_what_the_claude_engine_does_not_do_is_refused(self):
+        for flags in (['--engine', 'claude', '--role', 'work'], ['--model', 'claude-test'],
+                      ['--engine', 'claude', '--role', 'review', '--readonly', '--fork', 'other'],
+                      ['--engine', 'claude', '--role', 'review', '--readonly', '--add-dir', '/tmp'],
+                      ['--engine', 'codex', '--model', 'claude-test'], ['--engine', 'gemini', '--model', 'claude-test']):
+            p = self.run_cli('start', '--task', 'x', '--new', *flags, '--cwd', self.work,
+                             '--prompt-file', self.prompt_file('instant' + RULE))
+            self.assertEqual(p.returncode, 2, (flags, p.stderr))
+            self.assertIn('UNSUPPORTED', p.stderr)
+        # a model named claude-* picks the engine by itself
+        p = self.run_cli('start', '--task', 'byname', '--new', '--model', 'claude-test', '--role', 'review', '--readonly',
+                         '--effort', 'high', '--cwd', self.work, '--prompt-file', self.prompt_file('by name' + RULE))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        run = Path(json.loads(p.stdout.splitlines()[0])['run'])
+        self.wait(run)
+        argv = self.calls()[-1]['argv']
+        self.assertEqual((argv[argv.index('--model') + 1], argv[argv.index('--effort') + 1]), ('claude-test', 'high'))
+        p = self.run_cli('send', run, 'and one more thing')
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn('UNSUPPORTED', p.stderr)
+        engines = json.loads(self.run_cli('engines').stdout)
+        self.assertEqual(engines['claude']['capabilities']['roles'], ['review'])
+        self.assertTrue(engines['claude']['capabilities']['attest'])
+        self.assertFalse(engines['gemini']['capabilities']['attest'])
+        p = self.run_cli('tasks', '--engine', 'claude')
+        self.assertIn('byname', p.stdout)
+
+    def test_a_missing_login_says_so(self):
+        run = self.review('nolog', 'auth', code=1)
+        self.assertIn('AUTH_REQUIRED', self.meta(run)['reason'])
+
+    def test_without_the_cli_nothing_starts(self):
+        self.env['CLAUDE_BIN'] = str(self.base / 'nowhere')
+        p = self.run_cli('start', '--engine', 'claude', '--task', 'none', '--new', '--role', 'review', '--readonly',
+                         '--cwd', self.work, '--prompt-file', self.prompt_file('x' + RULE))
+        self.assertEqual(p.returncode, 3)
+        self.assertIn('ENGINE_NOT_FOUND', p.stderr)
+        self.assertFalse((self.base / 'runs' / '.engines' / 'claude').exists())
