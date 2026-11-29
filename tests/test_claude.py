@@ -154,24 +154,38 @@ class ClaudeTests(Harness):
         self.assertIn('byname', p.stdout)
 
     def test_the_house_review_model_binds_every_review(self):
+        self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
+        free = self.review_codex('free', 'instant look')                 # before the policy: another model
         policy = Path(self.env['CODEX_TASK_POLICY'])
         policy.write_text(json.dumps(dict(review_phrases=[RULE.strip()], review_model='gpt-6.2-sol', design_model='astra')))
-        for flags in (['--engine', 'claude'], ['--model', 'claude-test'], ['--model', 'gpt-6.2-other']):
+        for flags in (['--engine', 'claude'], ['--model', 'claude-test'], ['--model', 'gpt-6.2-other'],
+                      ['--model', 'gpt-6.2-astra'], ['--model', 'GPT-6.2-SOL']):  # an independent design is not a review
             p = self.run_cli('start', '--task', 'bound', '--new', *flags, '--role', 'review', '--readonly', '--cwd',
                              self.work, '--prompt-file', self.prompt_file('look' + RULE))
             self.assertNotEqual(p.returncode, 0, (flags, p.stdout))
             self.assertIn('review_model', p.stderr)
-        self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
-        p = self.run_cli('start', '--task', 'bound', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+        run = self.review_codex('bound', 'instant look')                  # no --model: the house's reviewer
+        record = self.attest(run)
+        self.assertEqual((record['engine'], record['model'], record['effort']), ('codex', 'gpt-6.2-sol', 'high'))
+        p = self.run_cli('send', free, 'instant and one more')            # the old review cannot be continued
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('review_model', p.stderr)
+        p = self.run_cli('start', '--task', 'design', '--new', '--model', 'gpt-6.2-astra', '--readonly', '--cwd',
+                         self.work, '--prompt-file', self.prompt_file('instant design'))
+        self.assertEqual(p.returncode, 0, p.stderr)                       # an independent design runs as before
+        (self.work / 'reported-model').write_text('gpt-6.2-other')          # the server runs something else
+        p = self.run_cli('start', '--task', 'swapped', '--new', '--role', 'review', '--readonly', '--cwd', self.work,
                          '--prompt-file', self.prompt_file('instant look' + RULE))
-        self.assertEqual(p.returncode, 0, p.stderr)                      # the default Codex model is the house's
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('not gpt-6.2-sol', p.stdout + p.stderr)
+
+    def review_codex(self, task, prompt):
+        p = self.run_cli('start', '--task', task, '--new', '--role', 'review', '--readonly', '--cwd', self.work,
+                         '--prompt-file', self.prompt_file(prompt + RULE), *(['--model', 'gpt-6.2-other'] if task == 'free' else []))
+        self.assertEqual(p.returncode, 0, p.stderr)
         run = Path(json.loads(p.stdout.splitlines()[0])['run'])
         self.wait(run)
-        record = self.attest(run)
-        self.assertEqual((record['engine'], record['model']), ('codex', 'gpt-6.2-sol'))
-        p = self.run_cli('start', '--task', 'design', '--new', '--model', 'gpt-6.2-astra', '--role', 'review', '--readonly',
-                         '--cwd', self.work, '--prompt-file', self.prompt_file('instant design' + RULE))
-        self.assertEqual(p.returncode, 0, p.stderr)                      # an independent design is not a review
+        return run
 
     def test_a_missing_login_says_so(self):
         run = self.review('nolog', 'auth', code=1)

@@ -96,7 +96,7 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 | `protected_repos` | Codex 在这些仓库里不能 `git commit` / `git push` |
 | `blocked_ssh_hosts` | Codex 不能 ssh 到匹配的主机（shell 通配符） |
 | `block_claude` | Codex 不能调用 `claude` 命令 |
-| `review_model` | 审查（`--role review`）一律用 Codex 的这个模型，别的引擎和模型启动前拒绝；独立方案模型不受限 |
+| `review_model` | 审查（`--role review`）一律用 Codex 的这个模型：不写 `--model` 就用它，别的引擎和模型启动前拒绝，服务端实际跑的模型不符时运行失败，旧审查不能续接；独立方案用 `--readonly`、不加 `--role review` |
 | `masked_paths`、`masked_ssh_identities_of` | Codex 读不到这些文件、以及这些主机的 SSH 私钥（需要用户级 systemd） |
 | `task_template` | `codex-task template` 打印这份模板 |
 

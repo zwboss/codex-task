@@ -97,7 +97,9 @@ while True:
                 granted['writableRoots'] = [p['cwd']]
         else:
             granted = dict(type='dangerFullAccess')
-        result = dict(thread=dict(id=thread), model=p['model'], approvalPolicy=p['approvalPolicy'],
+        reported = Path('reported-model').read_text().strip() if Path('reported-model').exists() else p['model']
+        result = dict(thread=dict(id=thread), model=reported,  # tests: the server may run another model than asked
+                      approvalPolicy=p['approvalPolicy'],
                       sandbox=granted, reasoningEffort=p['config']['model_reasoning_effort'])
     if method == 'turn/start':
         assert active is None and p['threadId'] == thread

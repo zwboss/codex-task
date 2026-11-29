@@ -189,7 +189,8 @@ def attest_command(a):
         exit_code=int(code) if code not in (None, '') else None, session_id=meta.get('session_id'),
         repo=meta.get('repo_key'), git_common_dir=common, head=(after or {}).get('head'),
         files=files, tainted=tainted, started_unix=meta.get('started_unix'), ended_unix=meta.get('ended_unix'),
-        engine=engine_of(meta), model=meta.get('model'), effort=meta.get('effort'),
+        engine=engine_of(meta), model=meta.get('reported_model') or meta.get('model'),
+        effort=meta.get('reported_reasoning_effort') or meta.get('effort'),
     ), ensure_ascii=False, indent=1))
 
 
@@ -199,7 +200,8 @@ def start_run(a, *, prepare=None):
     from task_policy import load as load_policy
 
     policy = load_policy()
-    engine, model = choose(a.engine, a.model, DEFAULT_MODEL)
+    bound = a.role == 'review' and policy['review_model']   # the house names the reviewer
+    engine, model = choose(a.engine, a.model or (bound if bound and not a.engine else None), DEFAULT_MODEL)
     effort = (a.effort or DEFAULT_EFFORT) if engine == 'codex' else a.effort
     if engine == 'codex' and policy['effort'] and effort != policy['effort']:  # checked first, before anything is read or started
         sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {effort}")
@@ -233,11 +235,11 @@ def start_run(a, *, prepare=None):
     readonly = a.readonly or engine in ('gemini', 'claude')
     if a.role == 'review' and not readonly:
         sys.exit('codex-task: --role review requires --readonly')
-    design = engine == 'codex' and policy['design_model'] and policy['design_model'] in model
-    if a.role == 'review' and policy['review_model'] and not design and (engine, model) != ('codex', policy['review_model']):
-        # The reviewer is fixed by the house: a review by another engine or model is not the review asked for.
-        sys.exit(f"codex-task: 审查一律用 Codex 的 {policy['review_model']}（策略 review_model），"
-                 f"不接受 {engine} 的 {model or '默认模型'}；去掉 --engine 和 --model 即可")
+    if bound and (engine, model) != ('codex', bound):
+        # The reviewer is fixed by the house: a review by another engine or model is not the review asked for. An
+        # independent design is not a review: it runs with --readonly and without --role review.
+        sys.exit(f"codex-task: 审查一律用 Codex 的 {bound}（策略 review_model），不接受 {engine} 的 {model or '默认模型'}；"
+                 '去掉 --engine 和 --model 即可。独立方案不是审查：用 --readonly，不加 --role review')
     if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
         # An independent design sees only the user's words and background, never the caller's draft.
         found = [w for w in policy['draft_markers'] if w in prompt]
@@ -278,7 +280,7 @@ def start_run(a, *, prepare=None):
         resume, parent, prefix = plan_start(runs, name, a.role, a.new, a.confirm, policy['review_rounds'], **gemini)
         return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
-                      writable=writable, fork=fork, engine=engine, binary=binary)
+                      writable=writable, fork=fork, engine=engine, binary=binary, required_model=bound or None)
 
 
 def sandbox_settings(writable):
@@ -292,7 +294,7 @@ def sandbox_settings(writable):
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
-           task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None):
+           task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None):
     import hashlib
     import subprocess
     import uuid
@@ -319,6 +321,8 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
         meta.update(engine=engine, cmd=[binary], sandbox='plan+sandbox+snapshot')
     if readonly:
         meta.update(readonly_audit_version=2, readonly_verdict='只读未证实', readonly_violation=None)
+    if required_model:
+        meta['required_model'] = required_model  # the worker refuses a session the server runs on another model
     save(run / 'meta.json', meta)
     log = run / 'codex.log'
     log.touch()
@@ -398,6 +402,12 @@ def control(a, *, prepare=None):
     engine = engine_of(meta)
     mode = a.cmd
     msg = None
+    if a.cmd == 'send' and meta.get('role') == 'review':
+        from task_policy import load as load_policy
+        bound = load_policy()['review_model']
+        if bound and (engine, meta.get('reported_model') or meta.get('model')) != ('codex', bound):
+            sys.exit(f"codex-task: 这次审查用的不是 Codex 的 {bound}（策略 review_model），不能再给它发消息或续接；"
+                     '按策略重新开一轮审查')
     if mode == 'send':
         if (a.message is None) == (a.message_file is None):
             sys.exit('provide either MESSAGE or --message-file')

@@ -314,6 +314,8 @@ class Server:
             if (granted['type'] != 'workspaceWrite' or missing
                     or bool(granted.get('networkAccess')) != bool(m.get('network_access'))):
                 raise RuntimeError(f'app-server sandbox differs from the request: {granted}')
+        if m.get('required_model') and r.get('model') != m['required_model']:
+            raise RuntimeError(f"app-server runs model {r.get('model')}, not {m['required_model']} (policy review_model)")
         if not self.thread_lock:
             self.lock_thread(self.thread)
         self.state('starting', session_id=self.thread, reported_model=r['model'],
