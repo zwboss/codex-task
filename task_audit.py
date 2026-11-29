@@ -46,8 +46,8 @@ def head_log(root, timeout=300):
 
 
 # Separate from the timeout for required Git evidence, including for live queries.
-IGNORED_SECONDS = 5
-IGNORED_ENTRIES = 65536
+IGNORED_SECONDS = float(os.environ.get('CODEX_TASK_IGNORED_SECONDS') or 15)
+IGNORED_ENTRIES = 1_000_000
 
 
 def ignored_snapshot(root, runs, files):

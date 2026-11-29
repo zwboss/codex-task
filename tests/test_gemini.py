@@ -113,6 +113,7 @@ class GeminiTests(Harness):
                          '--prompt-file', self.prompt_file('instant'))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('.engines', json.loads(p.stdout)['run'])
+        self.wait(Path(json.loads(p.stdout)['run']))  # let the run end before the temporary directory goes
 
     def test_without_agy_only_gemini_fails(self):
         self.env['AGY_BIN'] = str(self.base / 'no-such-agy')

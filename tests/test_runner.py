@@ -336,6 +336,7 @@ class RunnerTests(Harness):
                        f'exec {shlex.quote(shutil.which("git"))} "$@"\n')
         git.chmod(0o755)
         self.env['PATH'] = str(self.base) + os.pathsep + self.env['PATH']
+        self.env['CODEX_TASK_IGNORED_SECONDS'] = '0.5'
         prompt = self.base / 'prompt'
         prompt.write_text('instant readonly')
         proc = subprocess.run([*CLI, *with_task(['start', '--readonly', '--cwd', self.work,
