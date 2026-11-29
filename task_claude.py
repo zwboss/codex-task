@@ -38,8 +38,9 @@ TIMEOUT_SECONDS = float(os.environ.get('CODEX_TASK_CLAUDE_TIMEOUT') or 3600)
 # What the caller's conversation would leave in the environment: never handed to the review session.
 CALLER_ENV = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PARENT_SESSION_ID',
               'CLAUDE_CODE_SSE_PORT', 'CLAUDE_JOB_DIR', 'AGENT_KIT_SEAT')
-PREAMBLE = ('（只读审查：不要修改工作区里的任何文件，不要提交、推送或改 git 状态。可以运行只读命令，必要时编译和跑测试，'
-            '产物只写在构建目录和临时目录。直接用文字给出完整结论。）\n\n')
+PREAMBLE = ('（只读审查：不要修改工作区里的任何文件，不要提交、推送或改 git 状态。这轮审查的记录要能当提交证据：只用 Read、Grep、Glob 和只读命令'
+            '（git show、git diff、git log、cat、ls、rg、shasum 等），不要运行解释器（python、awk、perl 等）、测试或构建，'
+            '不要把输出重定向到文件，否则只读结论无法证实；任务单明确要求运行程序时才运行。直接用文字给出完整结论。）\n\n')
 
 
 class ConfinementUnavailable(Exception):

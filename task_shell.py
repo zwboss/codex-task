@@ -38,6 +38,10 @@ class QuotedLiteral(str):
     """A word whose expansion characters were quoted as literal bytes."""
 
 
+# Device paths that only pass bytes on: writing to them leaves nothing on disk.
+STREAMS = ('/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', '/dev/fd/1', '/dev/fd/2')
+
+
 def tokens(script):
     """Yield word/operator tokens with source offsets. Heredoc bodies are data tokens."""
     i = 0
@@ -533,7 +537,7 @@ def filesystem(name, args, remote, file, hit):
         else name
     )
     for operand in operands or ([] if name == 'tee' else ['']):
-        if operand != '/dev/null':
+        if operand not in STREAMS:
             file(rule, operand)
 
 
@@ -896,7 +900,7 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
                     opt = '-O' if name == 'wget' else '-o'
                     long = '--output-document' if name == 'wget' else '--output'
                     if a in (opt, long) and j + 1 < len(args):
-                        if args[j + 1] not in ('-', '/dev/null'):
+                        if args[j + 1] != '-' and args[j + 1] not in STREAMS:
                             file('download output', args[j + 1])
                     elif a.startswith(long + '=') or a.startswith(opt) and len(a) > 2:
                         file('download output', a.split('=', 1)[1] if a.startswith(long) else a[2:])
@@ -1105,7 +1109,7 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
             elif redirect:
                 if (
                     redirect in REDIR
-                    and value != '/dev/null'
+                    and value not in STREAMS
                     and not (redirect == '>&' and (value.isdigit() or value == '-'))
                 ):
                     file('redirect', value)

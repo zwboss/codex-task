@@ -159,6 +159,7 @@ class EffectTests(unittest.TestCase):
 
     def test_redirect_fd_flags_and_quoted_literals(self):
         self.assertEqual(self.hits('cp a /etc/out 2>/dev/null'), {('cp', 'write', 'local-other')})
+        self.assertFalse(self.hits('git show HEAD:a > /dev/stdout; ls 2> /dev/stderr'))
         self.assertIn(('redirect', 'write', 'project'), self.hits("echo x > '$HOME/x'"))
         self.assertEqual(self.hits('rm -- -name'), {('rm', 'write', 'project')})
         self.assertIn(('tar', 'unknown', 'unknown'), self.hits('tar cf'))
