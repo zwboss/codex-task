@@ -310,6 +310,9 @@ def worker_gone(meta):
 
 def terminal(run, meta):
     code_path = run / 'exit_code'
+    if meta.get('engine') == 'gemini-app':
+        from task_gemini_app_process import recover
+        meta = recover(run, meta)
     # A published result takes precedence over PID inspection, including after PID reuse.
     if not code_path.exists() and not worker_gone(meta):
         return None

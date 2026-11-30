@@ -156,14 +156,17 @@ def view(obj):
     if method == 'task/tool' and p.get('name') in ('write', 'patch'):
         if p.get('status') == 'denied':
             return dict(method='task/notice', params=dict(base, kind='denied', message='denied: ' + p['name']), **stamp)
-        if p.get('status') == 'completed' and p.get('path'):
-            item = dict(type='fileChange', id=p.get('id'), status='completed', changes=[dict(path=p['path'])])
+        paths = p.get('paths') or ([p['path']] if p.get('path') else [])
+        if p.get('status') == 'completed' and paths:
+            item = dict(type='fileChange', id=p.get('id'), status='completed', changes=[dict(path=path) for path in paths])
             return dict(method='item/completed', params=dict(base, turnId=turn, item=item), **stamp)
     if method == 'task/command':
         if p.get('status') == 'denied':
             return dict(method='task/notice', params=dict(base, kind='denied', message='denied: ' + p.get('command', '')),
                         **stamp)
         item = dict(type='commandExecution', id=p.get('id'), command=p.get('command', ''), cwd=p.get('cwd'))
+        if p.get('status') == 'running':
+            return dict(method='item/started', params=dict(base, turnId=turn, item=item), **stamp)
         ok = p.get('status') == 'completed'
         item.update(exitCode=p.get('exit_code', 0 if ok else None), status='completed' if ok else 'failed')
         if 'duration_ms' in p:

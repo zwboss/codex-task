@@ -16,11 +16,46 @@ let bundleID = "com.google.GeminiMacOS"
 let failedTurn = "chat.failedTurnErrorView"
 let dumpHint = "hint: inspect the hidden window with `codex-task gemini-app dump`"
 let maxLine = 16 * 1024 * 1024
+let axTimeout: Float = 2
+
+// The bridge handles requests serially on its main thread.
+final class AXBudget {
+    var deadline = TimeInterval.infinity
+    var failures = 0
+
+    func check() throws {
+        guard uptime() < deadline else { throw BridgeFailure("TIMEOUT", "Gemini App request deadline expired.") }
+    }
+
+    func call(_ element: AXUIElement, _ action: () -> AXError) -> AXError {
+        let remaining = deadline - uptime()
+        guard remaining > 0 else {
+            failures += 1
+            return .cannotComplete
+        }
+        let shortened = remaining < Double(axTimeout)
+        if shortened { AXUIElementSetMessagingTimeout(element, Float(remaining)) }
+        defer { if shortened { AXUIElementSetMessagingTimeout(element, 0) } }
+        let result = action()
+        if [.cannotComplete, .failure, .invalidUIElement, .apiDisabled].contains(result) { failures += 1 }
+        return result
+    }
+
+    func withDeadline<T>(_ end: TimeInterval, _ action: () throws -> T) rethrows -> T {
+        let previous = deadline
+        deadline = end
+        defer { deadline = previous }
+        return try action()
+    }
+}
+
+let axBudget = AXBudget()
 
 extension AXUIElement {
     func attribute<T>(_ name: String) -> T? {
         var result: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(self, name as CFString, &result) == .success else { return nil }
+        let status = axBudget.call(self) { AXUIElementCopyAttributeValue(self, name as CFString, &result) }
+        guard status == .success else { return nil }
         return result as? T
     }
 
@@ -37,9 +72,14 @@ extension AXUIElement {
     }
 
     func press(_ message: String) throws {
-        guard AXUIElementPerformAction(self, kAXPressAction as CFString) == .success else {
+        try axBudget.check()
+        guard axBudget.call(self, { AXUIElementPerformAction(self, kAXPressAction as CFString) }) == .success else {
             throw BridgeFailure("AX_ACTION_FAILED", message)
         }
+    }
+
+    func setValue(_ text: String) -> Bool {
+        axBudget.call(self) { AXUIElementSetAttributeValue(self, kAXValueAttribute as CFString, text as CFString) } == .success
     }
 
     func matches(_ labels: [String], role expected: String) -> Bool {
@@ -60,10 +100,13 @@ func uptime() -> TimeInterval {
 }
 
 func waitFor<T>(_ seconds: TimeInterval, failure: BridgeFailure, _ check: () throws -> T?) throws -> T {
-    let deadline = uptime() + seconds
+    let deadline = min(uptime() + seconds, axBudget.deadline)
     repeat {
-        if let result = try check() { return result }
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+        try axBudget.check()
+        let result = try check()
+        try axBudget.check()
+        if let result { return result }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: max(0, min(0.25, deadline - uptime()))))
     } while uptime() < deadline
     throw failure
 }
@@ -121,7 +164,9 @@ func composer(_ elements: [AXUIElement], ordinary: Bool = true) -> AXUIElement? 
         let temporary = ["通过临时对话提问", "Ask in a temporary chat", "Ask in a Temporary Chat"]
         if ordinary && temporary.contains(node.label ?? "") { return false }
         var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(node, kAXValueAttribute as CFString, &settable) == .success
+        return axBudget.call(node) {
+            AXUIElementIsAttributeSettable(node, kAXValueAttribute as CFString, &settable)
+        } == .success
             && settable.boolValue
     })
 }
@@ -231,6 +276,7 @@ final class Connection {
     }
 
     func alive() throws {
+        try axBudget.check()
         var byte: UInt8 = 0
         let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
         if n == 0 || n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
@@ -269,7 +315,9 @@ final class Connection {
         try data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return }
             var sent = 0
+            let deadline = uptime() + Double(axTimeout)
             while sent < bytes.count {
+                guard uptime() < deadline else { throw BridgeFailure("TIMEOUT", "Response write deadline expired.") }
                 let n = Darwin.send(fd, base.advanced(by: sent), bytes.count - sent, 0)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw BridgeFailure("CANCELED", "Could not send to the client.") }
@@ -294,13 +342,17 @@ final class Bridge {
     var native: String?
     var fingerprint: [String]?
     var researchPrepared = false
+    var lastStop: String?
 
     func ui(_ app: NSRunningApplication, _ root: AXUIElement) throws -> UI {
+        try axBudget.check()
         try requireHidden(app)
         guard let window = currentWindow(root) else {
             throw BridgeFailure("APP_UNAVAILABLE", "Gemini App needs one accessible window.")
         }
-        return UI(window: window, root: root)
+        let state = UI(window: window, root: root)
+        try axBudget.check()
+        return state
     }
 
     func remember(_ key: String, _ app: NSRunningApplication, _ ui: UI) {
@@ -349,7 +401,6 @@ final class Bridge {
             guard installed else { throw BridgeFailure("APP_NOT_FOUND", "Install and sign in to Gemini App.") }
             guard let app = existing else { throw BridgeFailure("APP_UNAVAILABLE", "Open Gemini App, sign in, then hide it.") }
             let root = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(root, 2)
             let state = try ui(app, root)
             let signIn = isSignIn(state.elements)
             if signIn || state.draft != nil { response["logged_in"] = !signIn }
@@ -372,6 +423,7 @@ final class Bridge {
 
     func open(_ key: String, _ request: [String: Any], _ app: NSRunningApplication, _ root: AXUIElement,
               _ client: Connection) throws -> [String: Any] {
+        lastStop = nil
         let resume = (request["resume"] as? Bool) == true
         var state = try waitFor(12, failure: BridgeFailure("APP_UNAVAILABLE", "Gemini App needs an accessible hidden window.")) {
             () throws -> UI? in
@@ -491,16 +543,49 @@ final class Bridge {
         }
     }
 
-    func stop(_ app: NSRunningApplication, _ root: AXUIElement) throws {
-        let state = try ui(app, root)
-        if state.generating {
-            guard let button = state.stop else {
-                throw BridgeFailure("UNSUPPORTED", "Could not uniquely identify the stop control; " + dumpHint)
+    func stop(_ app: NSRunningApplication, _ root: AXUIElement, owns: (UI) -> Bool) throws -> String {
+        func buttons(verifyOwnership: Bool) throws -> [AXUIElement] {
+            let failures = axBudget.failures
+            let state = try ui(app, root)
+            if verifyOwnership && !owns(state) || state.window != window
+                || native != nil && state.id != nil && state.id != native {
+                throw BridgeFailure("SESSION_LOST", "Could not verify which conversation Gemini is showing.")
             }
-            try button.press("Could not stop Gemini generation.")
-            _ = try waitFor(8, failure: BridgeFailure("STOP_FAILED", "Gemini generation did not stop.")) {
-                try !self.ui(app, root).generating ? true : nil
+            let buttons = state.elements.filter { $0.identifier == "stop_button" }
+            let observed = !buttons.isEmpty || state.draft != nil
+            guard observed, axBudget.failures == failures else {
+                throw BridgeFailure("AX_UNAVAILABLE", "Could not verify whether Gemini is generating.")
             }
+            return buttons
+        }
+
+        let initial = try buttons(verifyOwnership: true)
+        guard !initial.isEmpty else { return "idle" }
+        guard let button = unique(initial) else {
+            throw BridgeFailure("UNSUPPORTED", "Could not uniquely identify the stop control; " + dumpHint)
+        }
+        try requireHidden(app)
+        try button.press("Could not stop Gemini generation.")
+        _ = try waitFor(8, failure: BridgeFailure("STOP_FAILED", "Gemini generation did not stop.")) {
+            try buttons(verifyOwnership: false).isEmpty ? true : nil
+        }
+        return "stopped"
+    }
+
+    func stopRequest(_ key: String, _ client: Connection) -> [String: Any] {
+        do {
+            try client.alive()
+            if session == key, lastStop == "stopped" { return ["stop_status": "stopped"] }
+            guard let app = runningApp() else { return ["stop_status": "idle"] }
+            try requireAccessibility()
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            let result = try stop(app, root) { self.owns(key, app, $0) }
+            if let current = try? ui(app, root) { remember(key, app, current) }
+            return ["stop_status": result]
+        } catch let error as BridgeFailure {
+            return ["stop_status": "unconfirmed", "message": "\(error.code): \(error.message)"]
+        } catch {
+            return ["stop_status": "unconfirmed", "message": error.localizedDescription]
         }
     }
 
@@ -511,6 +596,7 @@ final class Bridge {
         guard !state.busy, let input = composer(state.elements) else {
             throw BridgeFailure("APP_BUSY", "Gemini has no idle ordinary composer.")
         }
+        lastStop = nil
         if research && (!researchPrepared || !researchSelected(state)) {
             throw BridgeFailure("UNSUPPORTED", "Deep Research has not been selected; " + dumpHint)
         }
@@ -522,7 +608,7 @@ final class Bridge {
         var pressed = false
         do {
             try client.alive()
-            guard AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, text as CFString) == .success else {
+            guard input.setValue(text) else {
                 throw BridgeFailure("AX_ACTION_FAILED", "Could not fill the Gemini composer.")
             }
             let send = try waitFor(5, failure: BridgeFailure("AX_ACTION_FAILED", "Gemini did not enable the submit button.")) {
@@ -564,6 +650,7 @@ final class Bridge {
                         try confirm.press("Gemini did not accept the Deep Research plan.")
                         baseline = Baseline(next)
                         confirmed = true
+                        lastPartial = ""
                         return nil
                     }
                     if baseline.reply(next) != nil {
@@ -586,28 +673,33 @@ final class Bridge {
             }
             return result
         } catch {
-            if let next = try? ui(app, root), next.window == window,
-               native == nil || next.id == nil || next.id == native {
-                if pressed {
-                    try? stop(app, root)
-                } else if input.value == text {
-                    // Clear only the unsent draft we inserted, while the window remains hidden.
-                    AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, "" as CFString)
+            axBudget.withDeadline(uptime() + 5) {
+                if let next = try? ui(app, root), next.window == window,
+                   native == nil || next.id == nil || next.id == native {
+                    if pressed {
+                        lastStop = try? stop(app, root) { _ in true }
+                    } else if input.value == text {
+                        // Clear only the unsent draft we inserted, while the window remains hidden.
+                        _ = input.setValue("")
+                    }
+                    if let current = try? ui(app, root) { remember(key, app, current) }
                 }
-                if let current = try? ui(app, root) { remember(key, app, current) }
             }
             throw error
         }
     }
 
     func dump(_ node: AXUIElement, depth: Int = 18) -> [String: Any] {
-        ["role": node.role ?? "", "identifier": node.identifier ?? "", "title": node.title ?? "",
+        guard uptime() < axBudget.deadline else { return [:] }
+        return ["role": node.role ?? "", "identifier": node.identifier ?? "", "title": node.title ?? "",
          "description": node.label ?? "", "children": depth > 0 ? node.children.map { dump($0, depth: depth - 1) } : []]
     }
 
     func handle(_ request: [String: Any], _ client: Connection) throws -> [String: Any] {
-        try client.alive()
         let op = request["op"] as? String ?? ""
+        let key = (request["session"] as? String).flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
+        if op == "stop", let key { return stopRequest(key, client) }
+        try client.alive()
         if op == "check" { return check() }
         try requireAccessibility()
         let app: NSRunningApplication
@@ -625,20 +717,12 @@ final class Bridge {
             throw error
         }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 2)
         if op == "dump" { return ["tree": dump(try ui(app, root).window)] }
-        guard let key = request["session"] as? String, UUID(uuidString: key) != nil else {
+        guard let key else {
             throw BridgeFailure("BRIDGE_PROTOCOL", "Expected a logical session UUID.")
         }
         if op == "open" { return try open(key, request, app, root, client) }
         let state = try ui(app, root)
-        if op == "stop" {
-            if owns(key, app, state) {
-                try stop(app, root)
-                remember(key, app, try ui(app, root))
-            }
-            return [:]
-        }
         guard owns(key, app, state) else { throw BridgeFailure("SESSION_LOST", "The App is no longer showing this conversation.") }
         if op == "select_model", let model = request["model"] as? String {
             let selected = try selectModel(model, app, root, client)
@@ -694,6 +778,7 @@ func serve(_ path: String) throws {
     }
 
     let bridge = Bridge()
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axTimeout)
     while true {
         let fd = accept(listener, nil, nil)
         if fd < 0 && errno == EINTR { continue }
@@ -711,7 +796,16 @@ func serve(_ path: String) throws {
             let connection = Connection(fd)
             do {
                 if let request = try connection.readRequest() {
-                    let response = try bridge.handle(request, connection)
+                    guard let deadline = request["deadline_unix"] as? Double, deadline.isFinite else {
+                        throw BridgeFailure("BRIDGE_PROTOCOL", "Expected a request deadline.")
+                    }
+                    let seconds = min(86410, deadline - Date().timeIntervalSince1970)
+                    let response = try axBudget.withDeadline(uptime() + seconds) {
+                        axBudget.failures = 0
+                        let result = try bridge.handle(request, connection)
+                        if request["op"] as? String != "stop" { try axBudget.check() }
+                        return result
+                    }
                     try connection.emit(response.merging(["ok": true]) { _, value in value })
                 }
             } catch let error as BridgeFailure {

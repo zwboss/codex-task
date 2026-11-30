@@ -43,6 +43,8 @@ class FakeBridge:
         op = req['op']
         key = req.get('session')
         self.log(**req)
+        if req.get('deadline_unix', 0) <= time.time():
+            return dict(ok=False, code='TIMEOUT', message='fixture request deadline expired')
         if op == 'check':
             return dict(bridge=True, accessibility=True, installed=True, running=True, hidden=True, logged_in=True, ready=True)
         if op == 'dump':
@@ -59,7 +61,10 @@ class FakeBridge:
             self.active = key
             return dict(restored=restored, conversation_id=state['conversation_id'], model=state['model'])
         if op == 'stop':
-            return {}
+            if self.path.with_suffix('.stop-unconfirmed').exists():
+                return dict(stop_status='unconfirmed', message='fixture could not verify the AX state')
+            stopped = self.sessions.get(key, {}).pop('stopped', False)
+            return dict(stop_status='stopped' if stopped else 'idle')
         if key != self.active:
             return dict(ok=False, code='SESSION_LOST', message='fixture conversation is gone')
         state = self.sessions[key]
@@ -73,8 +78,12 @@ class FakeBridge:
                 return dict(ok=False, code='UNSUPPORTED', message='Deep Research tool absent; hint: use gemini-app dump')
             return {}
         prompt = req['text']
-        emit(event='submitted')
         brief = prompt.rsplit('User brief:\n', 1)[-1]
+        if brief.startswith('PRE_SUBMIT_FAIL'):
+            return dict(ok=False, code='AX_ACTION_FAILED', message='fixture did not submit')
+        if brief.startswith('PRE_SUBMIT_GATE') and self.gate(conn, req['seconds']) is not False:
+            return dict(ok=False, code='TIMEOUT', message='fixture timed out before submission')
+        emit(event='submitted')
         if op == 'deep_research':
             emit(event='plan', text='1. Find primary sources.\n2. Compare findings.')
             self.log(op='confirm_plan', session=key)
@@ -82,9 +91,11 @@ class FakeBridge:
         if 'FAILED_TURN' in brief:
             return dict(ok=False, code='FAILED_TURN', message='chat.failedTurnErrorView')
         if brief.startswith(('GATE', 'TIMEOUT')):
-            emit(event='partial', text='A partial answer from Gemini.')
+            emit(event='partial', delta='A partial answer ')
+            emit(event='partial', delta='from Gemini.')
             blocked = self.gate(conn, req['seconds'], timeout=brief.startswith('TIMEOUT'))
             if blocked is None:
+                state['stopped'] = True
                 return None
             if blocked:
                 return dict(ok=False, code='TIMEOUT', message='fixture generation timed out')
@@ -111,17 +122,24 @@ class FakeBridge:
                 dict(action='command', command='sleep 30 & child=$!; printf "%s %s\\n" "$$" "$child" > pids; wait'),
                 dict(action='finish', answer='Command finished.'),
             ]
+        elif brief.startswith('PATCH_RENAME'):
+            state['actions'] = [
+                dict(action='patch', patch='diff --git a/source.txt b/renamed.txt\nsimilarity index 100%\n'
+                                          'rename from source.txt\nrename to renamed.txt\n'),
+                dict(action='command', command='mv renamed.txt source.txt'),
+                dict(action='finish', answer='Patch was reverted.'),
+            ]
         elif brief.startswith('OUTPUT_LIMIT'):
             state['actions'] = [dict(action='command', command="yes fixture | head -n 1000"),
                                 dict(action='finish', answer='Truncation checked.')]
         elif brief.startswith('INVALID'):
             return dict(text='This unstructured answer is preserved.')
-        elif prompt.startswith('Use exactly one valid'):
+        elif prompt.startswith('Use exactly one'):
             return dict(text='This is the plain final answer.')
         elif not prompt.startswith('Local tool result.'):
             state['actions'] = [dict(action='finish', answer='Fixture answer: ' + brief.strip())]
         action = state['actions'].pop(0)
-        block = '```json\n' + json.dumps(action) + '\n```'
+        block = '```action\n' + json.dumps(action) + '\n```'
         return dict(text=block, conversation_id=state['conversation_id'], model=state['model'])
 
     def serve(self):

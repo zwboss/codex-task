@@ -9,7 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
+import gemini_app_bridge
 from task_engines import choose
 from task_gemini_app_tools import Tools, parse_action, readonly_command
 from task_io import process_state
@@ -99,6 +101,29 @@ class GeminiAppTests(unittest.TestCase):
                          '--cwd', self.work, '--prompt-file', self.prompt(prompt), *flags, check=check)
         return Path(json.loads(reply.stdout.splitlines()[0])['run']) if check else reply
 
+    def start_async(self, name, prompt, *flags):
+        cmd = [sys.executable, str(FAKE), 'start', '--engine', 'gemini-app', '--task', name, '--new',
+               '--cwd', str(self.work), '--prompt-file', str(self.prompt(prompt)), *flags]
+        proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+            if not proc.stdout.closed or not proc.stderr.closed:
+                proc.communicate(timeout=5)
+
+        self.addCleanup(cleanup)
+        return proc
+
+    def admitted_run(self, name):
+        def match():
+            for file in self.runs.glob('.engines/gemini-app/*/meta.json'):
+                meta = self.read(file)
+                if meta.get('task') == name and meta.get('admitted'):
+                    return file.parent
+        return self.until(match)
+
     def finish(self, run, code=0):
         file = run / 'exit_code'
         self.until(file.exists, lambda: (run / 'codex.log').read_text())
@@ -144,15 +169,24 @@ class GeminiAppTests(unittest.TestCase):
     def read_config(self, op):
         return json.loads(self.cli('gemini-app', op).stdout)
 
-    def test_install_print_is_side_effect_free(self):
-        reply = self.cli('gemini-app', 'install', '--print', real=True)
-        xml = reply.stdout[reply.stdout.index('<?xml'):reply.stdout.index('</plist>') + 8]
-        agent = plistlib.loads(xml.encode())
-        self.assertEqual(agent['LimitLoadToSessionType'], 'Aqua')
-        self.assertEqual(agent['ProgramArguments'][1], str(self.socket))
-        self.assertIn('launchctl bootstrap gui/', reply.stdout)
-        self.assertFalse((self.base / 'Library').exists())
-        self.assertFalse((self.base / 'gemini-app-bridge').exists())
+    def test_socket_directory_and_peer_identity(self):
+        # The live fake is a same-UID peer, including the Darwin getpeereid path.
+        with gemini_app_bridge.connect(self.socket) as peer:
+            self.assertEqual(gemini_app_bridge.peer_uid(peer), os.getuid())
+        mode = self.base.stat().st_mode & 0o777
+        for permissions in (0o770, 0o707):
+            self.base.chmod(permissions)
+            try:
+                with self.assertRaisesRegex(gemini_app_bridge.BridgeError, 'socket parent'):
+                    gemini_app_bridge.connect(self.socket)
+            finally:
+                self.base.chmod(mode)
+        with patch('gemini_app_bridge.os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(gemini_app_bridge.BridgeError, 'socket parent'):
+                gemini_app_bridge.connect(self.socket)
+        with patch('gemini_app_bridge.peer_uid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(gemini_app_bridge.BridgeError, 'different UID'):
+                gemini_app_bridge.request(self.socket, 'check')
 
     def test_tools_run_audit_and_watch(self):
         run = self.start('tools', 'MULTI_STEP', '--watch', '--cursor', 'claude')
@@ -168,11 +202,62 @@ class GeminiAppTests(unittest.TestCase):
         self.assertEqual([row['action']['action'] for row in tools], ['list', 'search', 'search', 'read', 'write', 'patch', 'command'])
         self.assertEqual(tools[3]['result']['output'], 'second\n')
         self.assertIn('test-ok', tools[-1]['result']['output'])
+        commands = [row['params'] for row in self.lines(run / 'events.jsonl') if row['method'] == 'task/command']
+        self.assertEqual([row['status'] for row in commands], ['running', 'completed'])
+        self.assertEqual(commands[0]['id'], commands[1]['id'])
+        self.assertEqual(commands[1]['exit_code'], 0)
         self.assertIn('command', self.cli('progress', run).stdout)
         self.assertIn('Tools completed.', self.cli('report', run).stdout)
         self.assertIn('completed', self.cli('watch', run, '--from-start').stdout)
         self.assertIn(run.name, self.cli('find', '--label', 'tools', '--engine', 'gemini-app').stdout)
         self.assertIn(run.name, self.cli('list', '--engine', 'gemini-app').stdout)
+
+    def test_patch_event_keeps_renamed_paths_after_revert(self):
+        run = self.start('patch-history', 'PATCH_RENAME')
+        self.finish(run)
+        audit = json.loads(self.cli('audit', run).stdout.split('== audit\n', 1)[1])
+        self.assertEqual(audit['workspace_changes'], [])
+        self.assertEqual(audit['event_workspace_paths'], ['renamed.txt', 'source.txt'])
+        patch_event = next(row['params'] for row in self.lines(run / 'events.jsonl')
+                           if row['params'].get('name') == 'patch')
+        self.assertEqual(patch_event['paths'], [str(self.work / name) for name in ('renamed.txt', 'source.txt')])
+
+    def test_submission_controls_launch_receipt_and_keeps_incremental_transcript(self):
+        failed = self.start('pre-submit-failure', 'PRE_SUBMIT_FAIL', check=False)
+        receipt = json.loads(failed.stdout)
+        self.assertFalse(receipt['started'])
+        self.assertIn('AX_ACTION_FAILED', receipt['reason'])
+        self.assertFalse((Path(receipt['run']) / 'raw/transcript.jsonl').exists())
+
+        waiting = self.start_async('pre-submit-wait', 'PRE_SUBMIT_GATE')
+        run = self.admitted_run('pre-submit-wait')
+        wire = self.socket.with_suffix('.log')
+        request = self.until(lambda: next((req for req in self.lines(wire)
+                                           if req.get('text', '').endswith('PRE_SUBMIT_GATE')), None))
+        self.assertGreater(request['deadline_unix'], time.time())
+        self.assertIsNone(waiting.poll())
+        self.assertFalse(self.read(run / 'meta.json').get('started'))
+        self.socket.with_suffix('.release').touch()
+        out, err = waiting.communicate(timeout=8)
+        self.assertEqual(waiting.returncode, 0, (out, err))
+        self.assertTrue(json.loads(out)['started'])
+        self.finish(run)
+        self.assertEqual(self.lines(run / 'raw/transcript.jsonl')[0]['role'], 'user')
+
+        run = self.start('partial-history', 'GATE before worker death')
+        self.until(lambda: 'from Gemini.' in (run / 'events.jsonl').read_text())
+        partials = [row['text'] for row in self.lines(run / 'raw/transcript.jsonl')
+                    if row['role'] == 'assistant_delta']
+        self.assertEqual(partials, ['A partial answer ', 'from Gemini.'])
+        os.kill(self.read(run / 'meta.json')['pid'], signal.SIGKILL)
+        self.until(lambda: json.loads(self.cli('wait', run, '--timeout', 0).stdout)['done'])
+        self.socket.with_suffix('.forget').touch()
+        reply = self.cli('send', 'partial-history', 'finish after handoff')
+        self.finish(Path(json.loads(reply.stdout)['run']))
+        recovered = next(row['text'] for row in self.lines(wire)
+                         if row.get('text', '').endswith('finish after handoff'))
+        self.assertIn('GATE before worker death', recovered)
+        self.assertIn('"role": "assistant_partial", "text": "A partial answer from Gemini."', recovered)
 
     def test_readonly_rejects_writes_and_detects_workspace_changes(self):
         run = self.start('look', 'READONLY', '--readonly')
@@ -259,6 +344,7 @@ class GeminiAppTests(unittest.TestCase):
         opened = [row['resume'] for row in self.lines(self.socket.with_suffix('.log'))
                   if row['op'] == 'open' and row['session'] == session]
         self.assertEqual(opened, [False, True])
+        self.assertEqual(self.read(run / 'meta.json')['app_stop']['status'], 'stopped')
 
         run = self.start('shell', 'LOCAL_SLOW')
         pids = self.work / 'pids'
@@ -266,6 +352,7 @@ class GeminiAppTests(unittest.TestCase):
         self.cli('stop', 'shell')
         self.finish(run, 1)
         self.assertEqual(self.read(run / 'meta.json')['reason'], 'stopped')
+        self.assertEqual(self.read(run / 'meta.json')['app_stop']['status'], 'idle')
 
         def gone(pid):
             try:
@@ -283,11 +370,93 @@ class GeminiAppTests(unittest.TestCase):
         self.finish(run, 1)
         self.assertEqual(self.read(run / 'meta.json')['reason'], 'interrupt')
 
+    def test_stop_unconfirmed_is_part_of_final_receipt(self):
+        run = self.start('unconfirmed', 'GATE wait for stop')
+        self.until(lambda: 'from Gemini.' in (run / 'events.jsonl').read_text())
+        self.socket.with_suffix('.stop-unconfirmed').touch()
+        self.cli('stop', run)
+        self.finish(run, 1)
+        final = json.loads(self.cli('wait', run, '--timeout', 0).stdout)
+        self.assertEqual(final['app_stop']['status'], 'unconfirmed')
+        self.assertIn('STOP_UNCONFIRMED', final['reason'])
+        self.assertIn('STOP_UNCONFIRMED', self.cli('report', run).stdout)
+        self.assertFalse(any(row['method'] == 'task/notice' and row['params'].get('kind') == 'stop'
+                             for row in self.lines(run / 'events.jsonl')))
+
+    def test_waiting_replacement_and_stop(self):
+        owner = self.start('owner', 'GATE owns App', '--readonly')
+        waiting = self.start_async('waiting', 'discard original', '--readonly')
+        cancel = self.start_async('cancel', 'discard canceled run', '--readonly')
+        replaced_run = self.admitted_run('waiting')
+        canceled_run = self.admitted_run('cancel')
+        self.cli('send', replaced_run, '--interrupt', 'first replacement')
+        self.cli('send', replaced_run, '--interrupt', 'last replacement')
+        self.cli('stop', canceled_run)
+        self.finish(canceled_run, 1)
+        out, err = cancel.communicate(timeout=8)
+        self.assertEqual(cancel.returncode, 2, (out, err))
+        self.assertFalse(json.loads(out)['started'])
+        self.assertIsNone(waiting.poll())
+        self.socket.with_suffix('.release').touch()
+        self.finish(owner)
+        out, err = waiting.communicate(timeout=8)
+        self.assertEqual(waiting.returncode, 0, (out, err))
+        self.assertEqual(self.finish(replaced_run), 'Fixture answer: last replacement')
+        wire = self.socket.with_suffix('.log').read_text()
+        for discarded in ('discard original', 'first replacement', 'discard canceled run'):
+            self.assertNotIn(discarded, wire)
+
+    def test_dead_worker_cleanup_precedes_next_writer_and_persists_terminal_state(self):
+        cases = ('wait', 'list', 'report', 'writer')
+        for observer in cases:
+            with self.subTest(observer=observer):
+                pids = self.work / 'pids'
+                pids.unlink(missing_ok=True)
+                run = self.start(f'dead-{observer}', 'LOCAL_SLOW')
+                self.until(lambda: pids.exists() and pids.read_text().strip())
+                group, child = map(int, pids.read_text().split())
+                marker = run / 'local_process.json'
+                self.assertEqual(self.read(marker)['pgid'], group)
+                self.assertEqual(self.lines(run / 'events.jsonl')[-1]['params']['status'], 'running')
+                pid = self.read(run / 'meta.json')['pid']
+                os.kill(pid, signal.SIGKILL)
+
+                def gone(pid):
+                    try:
+                        return process_state(pid)[0] in (b'Z', b'X')
+                    except (FileNotFoundError, ProcessLookupError):
+                        return True
+
+                self.until(lambda: gone(pid))
+                if observer == 'wait':
+                    self.cli('wait', run, '--timeout', 0)
+                elif observer == 'list':
+                    self.cli('list', '--engine', 'gemini-app')
+                elif observer == 'report':
+                    self.cli('report', run)
+                else:
+                    successor = self.start('successor', 'instant', engine='codex')
+                    self.finish(successor)
+                self.assertTrue((run / 'exit_code').exists())
+                self.assertIn('worker disappeared', self.finish(run, 1))
+                self.assertFalse(marker.exists())
+                self.until(lambda: gone(group) and gone(child))
+                final = json.loads(self.cli('wait', run, '--timeout', 0).stdout)
+                self.assertTrue(final['done'])
+                self.assertEqual(final['exit_code'], 1)
+                self.assertIn('failed 1', self.cli('list', '--engine', 'gemini-app').stdout)
+                commands = [row['params'] for row in self.lines(run / 'events.jsonl') if row['method'] == 'task/command']
+                self.assertEqual([row['status'] for row in commands], ['running', 'interrupted'])
+                self.assertEqual(commands[-1]['exit_code'], -signal.SIGKILL)
+                self.assertIn('"exit_code": -9', self.cli('audit', run).stdout)
+
     def test_dead_worker_close_sweep_and_engine_isolation(self):
         run = self.start('same-name', 'GATE kill worker')
         self.until(lambda: 'A partial answer' in (run / 'events.jsonl').read_text())
         os.kill(self.read(run / 'meta.json')['pid'], signal.SIGKILL)
-        self.assertIn('failed', json.loads(self.cli('wait', run, '--timeout', 15).stdout)['progress'])
+        final = json.loads(self.cli('wait', run, '--timeout', 15).stdout)
+        self.assertTrue(final['done'])
+        self.assertEqual(final['exit_code'], 1)
         self.assertEqual(json.loads(self.cli('progress', run).stdout)['status'], 'failed')
         self.assertIn('worker disappeared', self.cli('watch', run, '--from-start', check=False).stdout)
         self.assertEqual(self.cli('find', '--label', 'same-name', '--engine', 'gemini-app', '--running').stdout, '')
@@ -339,15 +508,86 @@ class GeminiAppTests(unittest.TestCase):
 
 
 class DesktopToolTests(unittest.TestCase):
+    def test_install_print_leaves_an_independent_home_tree_unchanged(self):
+        for preexisting_library in (False, True):
+            with self.subTest(preexisting_library=preexisting_library):
+                with tempfile.TemporaryDirectory(prefix='gemini-app-install-home-', dir='/tmp') as directory:
+                    home = Path(directory).resolve()
+                    library = home / 'Library'
+                    if preexisting_library:
+                        library.mkdir()
+                        (library / 'fixture').write_text('already present')
+                    state = home / 'state'
+                    env = dict(os.environ, HOME=str(home), CODEX_TASK_RUNS=str(state / 'runs'),
+                               CODEX_TASK_GEMINI_APP_SOCKET=str(state / 'app.sock'))
+                    env.pop('CODEX_TASK_WORKER', None)
+
+                    def tree():
+                        return {p.relative_to(home): (p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+                                for p in home.rglob('*')}
+
+                    before = tree()
+                    reply = subprocess.run([sys.executable, str(ROOT / 'codex_task.py'), 'gemini-app', 'install', '--print'],
+                                           env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(reply.returncode, 0, reply.stderr)
+                    xml = reply.stdout[reply.stdout.index('<?xml'):reply.stdout.index('</plist>') + 8]
+                    agent = plistlib.loads(xml.encode())
+                    self.assertEqual(agent['LimitLoadToSessionType'], 'Aqua')
+                    self.assertEqual(agent['ProgramArguments'][1], str(state / 'app.sock'))
+                    self.assertIn('launchctl bootstrap gui/', reply.stdout)
+                    self.assertEqual(tree(), before)
+
+    def test_action_protocol_requires_a_single_marked_terminal_block(self):
+        valid = '{"action":"finish","answer":"yes"}'
+        marked = '{"protocol":"codex-task","action":"finish","answer":"yes"}'
+        self.assertEqual(parse_action(marked), dict(action='finish', answer='yes'))
+        self.assertEqual(parse_action('action\n' + marked), dict(action='finish', answer='yes'))
+        self.assertEqual(parse_action('Examples\n```python\nprint(1)\n```\n```json\n' + valid
+                                      + '\n```\n~~~action\n' + valid + '\n~~~~'), dict(action='finish', answer='yes'))
+        for invalid in (valid, 'json\n' + valid, '```json\n' + valid + '\n```',
+                        '```action\n' + valid + '\n```\ntrailing prose',
+                        '```action\n' + valid + '\n```\n```action\n' + valid + '\n```',
+                        '````python\n```\n```action\n' + valid + '\n```', '    ```action\n' + valid + '\n```',
+                        '```action\n{"action":"write","action":"finish","answer":"yes"}\n```',
+                        '{"protocol":"other","protocol":"codex-task","action":"finish","answer":"yes"}'):
+            self.assertIsNone(parse_action(invalid), invalid)
+
     def test_protocol_and_readonly_segments(self):
-        self.assertIsNone(parse_action('```json\n{"action":"read","path":"source","start":true}\n```'))
-        self.assertIsNone(parse_action('{"action":"search","path":".","query":"a","mode":"other"}'))
-        self.assertIsNone(parse_action('```json\n{"action":"finish","answer":"one"}\n```\n'
-                                       '```json\n{"action":"finish","answer":"two"}\n```'))
+        self.assertIsNone(parse_action('```action\n{"action":"read","path":"source","start":true}\n```'))
+        self.assertIsNone(parse_action('{"protocol":"codex-task","action":"search","path":".","query":"a","mode":"other"}'))
         self.assertTrue(readonly_command('git status && cat source.txt | head'))
         for line in ('head > file', 'cat $(touch file)', 'ls | touch x', 'rg --pre=touch text',
                      'cat < input', 'git show --ext-diff HEAD'):
             self.assertFalse(readonly_command(line), line)
+
+    def test_structured_writes_and_patches_refuse_git_metadata(self):
+        with tempfile.TemporaryDirectory(prefix='gemini-app-git-metadata-', dir='/tmp') as directory:
+            root = Path(directory).resolve()
+            work, extra, temp = (root / part for part in ('work', 'extra', 'tmp'))
+            for path in (work, extra, temp):
+                path.mkdir()
+            gitdir = extra / 'metadata'
+            subprocess.run(['git', 'init', '-q', '--separate-git-dir', gitdir, work], check=True)
+            (work / 'alias').symlink_to(gitdir, target_is_directory=True)
+            meta = dict(cwd=str(work), writable_roots=[str(extra)], readonly=False, network_access=False, deny_read=[])
+            tools = Tools(meta, temp, root / 'runs', root / 'app.sock',
+                          output_limit=2048, seconds=5, tick=lambda: None)
+            self.assertIn(str(gitdir), tools.git_paths)
+            self.assertIn(str(work / '.git'), tools.profile)
+            self.assertIn(str(gitdir), tools.profile)
+            info = (work / '.git').read_text()
+            with patch('task_gemini_app_tools.sandbox_command', side_effect=lambda _, argv: argv):
+                for path in ('.git', 'nested/.git/fixture', str(gitdir / 'fixture'), 'alias/fixture'):
+                    result = tools.action(dict(action='write', path=path, text='blocked'))
+                    self.assertNotEqual(result['exit_code'], 0, result)
+                    self.assertIn('Git metadata is protected', result['output'])
+                for target in ('.git/fixture', 'nested/.git/fixture', 'alias/fixture'):
+                    diff = f'--- /dev/null\n+++ b/{target}\n@@ -0,0 +1 @@\n+fixture\n'
+                    result = tools.action(dict(action='patch', patch=diff))
+                    self.assertNotEqual(result['exit_code'], 0, result)
+                    self.assertIn('Git metadata is protected', result['output'])
+            self.assertEqual((work / '.git').read_text(), info)
+            self.assertFalse((gitdir / 'fixture').exists())
 
     @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').is_file(), 'requires macOS sandbox-exec')
     def test_real_sandbox_bounds_writes_denies_network_and_private_reads(self):
@@ -356,6 +596,8 @@ class DesktopToolTests(unittest.TestCase):
             work, extra, state, temp = (root / part for part in ('work', 'extra', 'runs', 'tmp'))
             for path in (work, extra, state, temp):
                 path.mkdir()
+            gitdir = extra / 'metadata'
+            subprocess.run(['git', 'init', '-q', '--separate-git-dir', gitdir, work], check=True)
             secret = work / 'secret'
             secret.write_text('denied content')
             meta = dict(cwd=str(work), writable_roots=[str(extra)], readonly=False, network_access=False,
@@ -370,6 +612,9 @@ class DesktopToolTests(unittest.TestCase):
             self.assertNotEqual(tools.action(dict(action='write', path=str(root / 'outside'), text='blocked'))['exit_code'], 0)
             self.assertNotEqual(tools.action(dict(action='read', path='secret'))['exit_code'], 0)
             self.assertNotEqual(tools.run(['/bin/sh', '-c', 'touch ../escaped'])['exit_code'], 0)
+            self.assertNotEqual(tools.run(['/usr/bin/touch', '.git'])['exit_code'], 0)
+            self.assertNotEqual(tools.run(['/usr/bin/touch', str(gitdir / 'blocked')])['exit_code'], 0)
+            self.assertFalse((gitdir / 'blocked').exists())
             self.assertNotEqual(tools.run([sys.executable, '-c',
                 'import socket; socket.socket().bind(("127.0.0.1", 0))'])['exit_code'], 0)
             self.assertFalse((root / 'outside').exists())

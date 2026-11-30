@@ -8,6 +8,7 @@ import plistlib
 import shlex
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -33,8 +34,31 @@ def socket_path(runs):
     return Path(os.environ.get('CODEX_TASK_GEMINI_APP_SOCKET') or runs.parent / 'gemini-app.sock').resolve()
 
 
+def check_socket_parent(path):
+    info = path.parent.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise OSError(errno.EACCES, 'socket parent must be owned by this user and writable only by its owner')
+
+
+def peer_uid(sock):
+    if sys.platform == 'darwin':
+        import ctypes
+        from task_io import _darwin_libc
+
+        uid, gid = ctypes.c_uint(), ctypes.c_uint()
+        if _darwin_libc().getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return uid.value
+    if hasattr(socket, 'SO_PEERCRED'):
+        credentials = struct.Struct('iII')
+        return credentials.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))[1]
+    raise OSError(errno.ENOTSUP, 'Unix peer credentials unavailable')
+
+
 def connect(path):
     try:
+        check_socket_parent(path)
         info = path.stat()
         if not stat.S_ISSOCK(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
             raise OSError(errno.EACCES, 'expected a user-owned 0600 Unix socket')
@@ -42,6 +66,8 @@ def connect(path):
         try:
             sock.settimeout(.2)
             sock.connect(str(path))
+            if peer_uid(sock) != os.getuid():
+                raise OSError(errno.EACCES, 'bridge socket peer belongs to a different UID')
         except BaseException:
             sock.close()
             raise
@@ -71,6 +97,7 @@ def require(runs):
 @contextlib.contextmanager
 def app_lock(path, tick=lambda: None):
     """Hold the UI across open, sends and local tool actions. The OS releases it on worker death."""
+    check_socket_parent(path)
     lock_path = path.with_suffix('.client.lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'a'):
@@ -87,11 +114,11 @@ def app_lock(path, tick=lambda: None):
 def request(path, op, *, timeout=45, tick=lambda: None, event=lambda _: None,
             trace=lambda *_: None, **fields):
     """One request per connection. Disconnecting cancels an active bridge operation."""
-    message = dict(op=op, **fields)
+    deadline = time.monotonic() + timeout
+    message = dict(op=op, deadline_unix=time.time() + timeout, **fields)
     payload = json.dumps(message, ensure_ascii=False).encode() + b'\n'
     if len(payload) > MAX_LINE:
         raise BridgeError('REQUEST_TOO_LARGE', 'bridge request exceeds 16 MiB')
-    deadline = time.monotonic() + timeout
     with connect(path) as sock:
         trace('request', message)
         buffer = bytearray()

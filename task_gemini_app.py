@@ -14,13 +14,42 @@ from task_io import load, locked, save
 from task_lifecycle import runs_of
 from task_resources import setting
 
-FORMAT_NOTE = 'Use exactly one valid fenced JSON action as described above. End with the finish action for a final answer.'
+FORMAT_NOTE = ('Use exactly one ```action fenced JSON object at the end, with "protocol":"codex-task". '
+               'Use the finish action for a final answer.')
 TOOL_RESULT = 'Local tool result. Continue the user task using one JSON action.\n'
 SANDBOX = 'macOS sandbox-exec'
 
 
 class Interrupted(Exception):
     pass
+
+
+def transcript_rows(file):
+    rows, replies = [], {}
+    with file.open(encoding='utf-8') as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # Death during an append can leave an incomplete final record.
+            key = row.pop('id', None)
+            role = row['role']
+            if role == 'research_plan':
+                replies.pop(key, None)
+            if key is None or role not in ('assistant_delta', 'assistant_snapshot', 'assistant'):
+                rows.append(row)
+                continue
+            reply = replies.get(key)
+            if reply is None:
+                reply = replies[key] = dict(role='assistant_partial', text='')
+                rows.append(reply)
+            if role == 'assistant_delta':
+                reply['text'] += row['text']
+            else:
+                reply['text'] = row['text']
+            if role == 'assistant':
+                reply['role'] = 'assistant'
+    return rows
 
 
 def sweep(runs, apply, limit):
@@ -61,6 +90,7 @@ class Driver:
         self.pending = collections.deque([(run / 'prompt.md').read_text()])
         self.turn = 0
         self.opened = False
+        self.waiting = True
         self.interruption = None
         self.status, self.reason, self.stopping, self.last = 'starting', None, False, ''
         self.handoff = ''
@@ -74,10 +104,10 @@ class Driver:
         params.setdefault('session', self.session)
         params.setdefault('turn_id', str(self.turn))
         obj = dict(method=method, params=params, _recorded_unix=time.time())
-        self.events.write(json.dumps(obj, ensure_ascii=False).encode() + b'\n')
+        self.events.write(json.dumps(obj, ensure_ascii=False).encode('utf-8', errors='backslashreplace') + b'\n')
 
     def raw_record(self, file, **fields):
-        with (self.raw / file).open('a', encoding='utf-8') as stream:
+        with (self.raw / file).open('a', encoding='utf-8', errors='backslashreplace') as stream:
             stream.write(json.dumps(fields, ensure_ascii=False) + '\n')
 
     def trace(self, direction, message):
@@ -97,8 +127,8 @@ class Driver:
         for path in paths:
             file = path / 'raw/transcript.jsonl'
             if file.is_file():
-                chunks.append(file.read_text())
-        return ''.join(chunks)
+                chunks.extend(transcript_rows(file))
+        return ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in chunks)
 
     def preamble(self):
         if self.research:
@@ -133,29 +163,49 @@ class Driver:
             self.record('task/notice', kind='conversation_lost', message=note)
 
     def response(self, text, key):
+        preamble = self.preamble() if self.handoff and not text.startswith(PROTOCOL) else ''
+        outbound = self.handoff + preamble + text
+        submitted = False
+
         def event(reply):
+            nonlocal submitted
             kind = reply.get('event')
             if kind == 'submitted':
-                self.raw_record('transcript.jsonl', role='user', text=text)
+                if submitted:
+                    return
+                submitted = True
+                self.raw_record('transcript.jsonl', id=key, role='user', text=text)
                 self.handoff = ''
+                if not self.meta.get('started'):
+                    digest = hashlib.sha256(outbound.encode()).hexdigest()
+                    self.state('running', started=True, session_id=self.session, input_observed=True,
+                               first_user_message_sha256=digest, sent_prompt_sha256=digest,
+                               reported_reasoning_effort=None, reported_sandbox=self.meta['sandbox'])
             elif kind == 'partial':
-                self.partial = reply.get('text', self.partial + reply.get('delta', ''))
+                if 'text' in reply:
+                    self.partial = reply['text']
+                    self.raw_record('transcript.jsonl', id=key, role='assistant_snapshot', text=self.partial)
+                elif delta := reply.get('delta'):
+                    self.partial += delta
+                    self.raw_record('transcript.jsonl', id=key, role='assistant_delta', text=delta)
                 if self.partial:
                     self.record('task/message', id=key, text=self.partial[-4000:], partial=True)
             elif kind == 'plan':
                 plan = reply['text']
-                self.raw_record('transcript.jsonl', role='research_plan', text=plan)
+                self.partial = ''
+                self.raw_record('transcript.jsonl', id=key, role='research_plan', text=plan)
                 self.record('task/research_plan', id=key, text=plan)
 
         self.partial = ''
-        preamble = self.preamble() if self.handoff and not text.startswith(PROTOCOL) else ''
-        result = self.request('deep_research' if self.research else 'send', text=self.handoff + preamble + text,
+        result = self.request('deep_research' if self.research else 'send', text=outbound,
                               seconds=self.seconds, timeout=self.seconds + 10, event=event)
+        if not submitted:
+            raise bridge.BridgeError('BRIDGE_PROTOCOL', 'Gemini App replied without confirming submission')
         answer = result.get('text')
         if not isinstance(answer, str) or not answer.strip():
             raise bridge.BridgeError('BRIDGE_PROTOCOL', 'empty Gemini App response')
         self.partial = ''
-        self.raw_record('transcript.jsonl', role='assistant', text=answer)
+        self.raw_record('transcript.jsonl', id=key, role='assistant', text=answer)
         self.record('task/message', id=key, text=answer)
         if result.get('conversation_id') or result.get('model'):
             self.state('running', app_conversation_id=result.get('conversation_id') or self.meta.get('app_conversation_id'),
@@ -171,19 +221,27 @@ class Driver:
         else:
             fields.update(name=name, path=action.get('path'))
         started = time.monotonic()
+
+        def command_start():
+            params = dict(fields, session=self.session, turn_id=str(self.turn))
+            self.record(category, status='running', **params)
+            return params
+
         try:
-            result = tools.action(action)
-        except Interrupted:
-            self.record(category, status='interrupted', **fields)
+            result = tools.action(action, on_command_start=command_start)
+        except Interrupted as error:
+            self.record(category, status='interrupted', exit_code=getattr(error, 'local_exit_code', None), **fields)
             raise
         except (OSError, ValueError) as error:
             result = dict(error=str(error))
         status = ('denied' if result.get('denied') else
                   'completed' if result.get('exit_code') == 0 else 'failed')
         self.record(category, status=status, exit_code=result.get('exit_code'), error=result.get('error'),
+                    **({'paths': result['paths']} if 'paths' in result else {}),
                     duration_ms=round((time.monotonic() - started) * 1000), **fields)
         self.raw_record('tools.jsonl', id=key, action=action, result=result)
-        return TOOL_RESULT + json.dumps(dict(action=name, **result), ensure_ascii=False)
+        return TOOL_RESULT + json.dumps(dict(action=name, **result), ensure_ascii=False).encode(
+            'utf-8', errors='backslashreplace').decode()
 
     def prepare_research(self):
         if self.research:
@@ -198,12 +256,6 @@ class Driver:
             self.prepare_research()
             preamble = self.preamble()
             text = preamble + ('\nUser brief:\n' if preamble else '') + message
-            if not self.meta.get('started'):
-                self.state('running', started=True, session_id=self.session, input_observed=True,
-                           first_user_message_sha256=None, reported_reasoning_effort=None,
-                           reported_sandbox=self.meta['sandbox'],
-                           sent_prompt_sha256=hashlib.sha256((self.handoff + text).encode()).hexdigest())
-
             malformed = sequence = 0
             step = 0
             recovery = False
@@ -246,7 +298,8 @@ class Driver:
             self.status = self.reason = 'completed'
         except Interrupted as error:
             self.status, self.reason = 'interrupted', str(error)
-            self.stop_app()
+            if self.opened:
+                self.stop_app()
         except bridge.BridgeError as error:
             self.status, self.reason = 'failed', str(error)
             if self.opened:
@@ -255,21 +308,27 @@ class Driver:
             self.status, self.reason = 'failed', str(error)
             raise
         finally:
-            if self.partial:
-                self.raw_record('transcript.jsonl', role='assistant_partial', text=self.partial)
-                self.partial = ''
             self.record('task/turn_completed', status=self.status,
                         **({'error': self.reason} if self.status != 'completed' else {}))
             self.state('idle')
 
     def stop_app(self):
         try:
-            self.request('stop', tick=False, timeout=15)
-            # Recheck ownership before the next turn, including when interrupted during model selection.
-            self.opened = False
+            result = self.request('stop', tick=False, timeout=15)
+            outcome = result.get('stop_status')
+            message = result.get('message') or 'bridge did not verify what happened'
         except bridge.BridgeError as error:
-            self.opened = False
-            self.record('task/notice', kind='stop', message=str(error))
+            outcome, message = 'unconfirmed', str(error)
+        # Recheck ownership before the next turn, including when interrupted during model selection.
+        self.opened = False
+        if outcome in ('stopped', 'idle'):
+            if not self.meta.get('app_stop_error'):
+                self.state(self.meta['status'], app_stop=dict(status=outcome))
+        else:
+            error = 'STOP_UNCONFIRMED: ' + message
+            self.state(self.meta['status'], app_stop=dict(status='unconfirmed', message=message),
+                       app_stop_error=error)
+            self.reason = f'{self.reason}; {error}'
 
     def tick(self, *, interrupt=True):
         with locked(self.run):
@@ -282,7 +341,10 @@ class Driver:
                     receipt = dict(error='UNSUPPORTED: live steering unavailable; hint: use --queue or --interrupt')
                 else:
                     receipt = dict(accepted=True, turn_id=str(self.turn), mode=mode)
-                    if mode in ('interrupt', 'replace', 'stop'):
+                    if self.waiting and mode == 'replace':
+                        if self.pending:
+                            self.pending.popleft()
+                    elif mode in ('interrupt', 'replace', 'stop'):
                         self.interruption = mode
                     if mode == 'stop':
                         self.stopping = True
@@ -301,13 +363,15 @@ class Driver:
     def loop(self):
         temp = self.run / 'tmp'
         temp.mkdir(mode=0o700)
-        tools = Tools(self.meta, temp, self.run.parent.parent.parent, self.socket,
-                      output_limit=self.output_limit, seconds=self.command_seconds, tick=self.tick)
         try:
+            tools = None
             # A worker waiting for the App remains controllable, including stop before the first turn.
             with bridge.app_lock(self.socket, self.tick):
                 if not self.research:
+                    tools = Tools(self.meta, temp, self.run.parent.parent.parent, self.socket,
+                                  output_limit=self.output_limit, seconds=self.command_seconds, tick=self.tick)
                     tools.probe()
+                self.waiting = False
                 while True:
                     self.tick(interrupt=False)
                     self.interruption = None

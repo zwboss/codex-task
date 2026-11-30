@@ -71,6 +71,9 @@ def admit(run, meta):
             if other_key != key:
                 continue
             if worker_gone(m):
+                if m.get('engine') == 'gemini-app':
+                    from task_gemini_app_process import recover
+                    recover(other, m)
                 stale.append(other.name)
             else:
                 conflicts.append(other.name)
@@ -191,7 +194,7 @@ def a_cmd(argv):
 
 def attest_command(a):
     """Stable, versioned record of one run for the trading repo's commit-msg hook (schema v1)."""
-    import subprocess
+    from task_audit import git_bytes
     from task_engines import EngineError, engine_of
     run = run_dir(a.run)
     meta = load(run / 'meta.json')
@@ -203,9 +206,8 @@ def attest_command(a):
     code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
     common = None
     if meta.get('git'):
-        p = subprocess.run(['git', '-C', meta['repo_key'], 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                           capture_output=True, text=True)
-        common = p.stdout.strip() if p.returncode == 0 else None
+        common = os.fsdecode(git_bytes(meta['repo_key'], 'rev-parse', '--path-format=absolute',
+                                       '--git-common-dir', check=False)).strip() or None
     files = {k: v.get('sha256') for k, v in (after or {}).get('files', {}).items()}
     tainted = None
     if before is not None and after is not None:
@@ -418,7 +420,7 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                                   first_user_message_sha256=meta.get('first_user_message_sha256'))), flush=True)
             return run
         if (run / 'exit_code').exists() or (proc.poll() is not None if proc else service.gone(meta)):
-            meta = load(run / 'meta.json')
+            meta = run_meta(run)
             with log.open('rb') as f:
                 f.seek(max(0, log.stat().st_size - 2000))
                 print(json.dumps(dict(run=str(run), started=False, reason=meta.get('reason'),
@@ -429,15 +431,19 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
         time.sleep(0.08)
 
 
+def run_meta(run):
+    meta = load(run / 'meta.json')
+    if meta.get('engine') == 'gemini-app':
+        from task_gemini_app_process import recover
+        return recover(run, meta)
+    return meta
+
+
 def status(run, meta):
     # Before 'rejected' existed, only this admission failure identified a lock refusal.
     if (meta.get('admitted') is False and meta.get('status') == 'failed'
             and str(meta.get('reason')).startswith('workspace writer already active: ')):
         return 'rejected'
-    if meta.get('engine') == 'gemini-app' and meta.get('status') in ('starting', 'running', 'idle'):
-        from task_watch import worker_gone
-        if not (run / 'exit_code').exists() and worker_gone(meta):
-            return 'failed'
     if 'status' in meta:
         return meta['status']
     if (run / 'exit_code').exists():
@@ -455,7 +461,7 @@ def control(a, *, prepare=None):
     from task_engines import CAPABILITIES, EngineError, engine_of, root
     from task_watch import worker_gone
     run = control_run(a.run, a.engine)
-    meta = load(run / 'meta.json')
+    meta = run_meta(run)
     engine = engine_of(meta)
     mode = a.cmd
     msg = None
@@ -492,6 +498,8 @@ def control(a, *, prepare=None):
             path = run / f'control-{time.monotonic_ns():020}-{uuid.uuid4().hex}.json'
             save(path, dict(mode=mode, message=msg))
     if path is None:
+        if engine == 'gemini-app':
+            run_meta(run)
         if a.cmd != 'send':
             sys.exit('run already finished')
         if not CAPABILITIES[engine]['queue']:
@@ -499,8 +507,10 @@ def control(a, *, prepare=None):
                               '(start another round instead)')
         deadline = time.monotonic() + 630
         while not (run / 'exit_code').exists():
-            if engine == 'gemini-app' and worker_gone(meta):
-                break
+            if engine == 'gemini-app':
+                run_meta(run)
+                if (run / 'exit_code').exists():
+                    break
             if time.monotonic() >= deadline:
                 sys.exit(f'run did not finish closing: {run}')
             time.sleep(.1)
@@ -541,6 +551,7 @@ def control(a, *, prepare=None):
         if (run / 'exit_code').exists() and not ack.exists():
             sys.exit(f"control failed: {load(run / 'meta.json').get('reason')}")
         if engine == 'gemini-app' and worker_gone(meta) and not ack.exists():
+            run_meta(run)
             sys.exit('control failed: worker disappeared before acknowledging the request')
         time.sleep(.05)
     result = load(ack)
@@ -555,7 +566,7 @@ def progress(a):
     from task_watch import last_activity
 
     run = run_dir(a.run)
-    meta = load(run / 'meta.json')
+    meta = run_meta(run)
     commands, files = {}, set()
     message, plan, usage = '', [], None
     events = run / 'events.jsonl'
@@ -599,26 +610,24 @@ def progress(a):
 
 def wait(a):
     run = run_dir(a.run)
-    meta = load(run / 'meta.json')
-    if meta.get('engine') == 'gemini-app':
-        from task_watch import worker_gone
+    meta = run_meta(run)
     deadline = time.time() + a.timeout
     while time.time() < deadline:
         if (run / 'exit_code').exists():
             break
-        if meta.get('engine') == 'gemini-app':
-            meta = load(run / 'meta.json')
-            if worker_gone(meta):
-                break
         time.sleep(min(.25, max(0, deadline - time.time())))
-    meta = json.loads((run / 'meta.json').read_text())
+        if meta.get('engine') == 'gemini-app':
+            meta = run_meta(run)
+    meta = run_meta(run)
     done = (run / 'exit_code').exists()
     log = run / 'codex.log'
     print(json.dumps(dict(run=str(run), done=done,
                           exit_code=int((run / 'exit_code').read_text().strip() or -1) if done else None,
                           elapsed_minutes=round(elapsed(meta) / 60, 1),
                           progress=f"{status(run, meta)} | {elapsed(meta)}s | {meta.get('session_id', '-')}",
-                          log_bytes=log.stat().st_size if log.exists() else 0), indent=1))
+                          log_bytes=log.stat().st_size if log.exists() else 0,
+                          **({k: meta.get(k) for k in ('reason', 'app_stop')} if meta.get('engine') == 'gemini-app'
+                             else {})), indent=1))
 
 
 def continuations(run):
@@ -635,7 +644,7 @@ def report(a):
     from task_audit import audit_data, changed_paths, git_bytes
 
     run = run_dir(a.run)
-    meta = json.loads((run / 'meta.json').read_text())
+    meta = run_meta(run)
     done = (run / 'exit_code').exists()
     data, before, after = audit_data(run, meta, RUNS)
     if meta.get('ended_unix') or not done:
@@ -664,7 +673,8 @@ def report(a):
         'resumed_from', 'forked_from', 'parent_run', 'started_at', 'reason', 'label', 'readonly', 'readonly_verdict',
         'readonly_violation', 'prompt_sha256', 'first_user_message_sha256')}
     if meta.get('engine') == 'gemini-app':
-        details.update(app_conversation_id=meta.get('app_conversation_id'), deep_research=meta.get('deep_research'))
+        details.update(app_conversation_id=meta.get('app_conversation_id'), deep_research=meta.get('deep_research'),
+                       app_stop=meta.get('app_stop'))
     print('== run')
     print(json.dumps(dict(details, status=status(run, meta)), ensure_ascii=False, indent=1))
     if 'resources' in meta:
@@ -689,7 +699,7 @@ def report(a):
         tracked = [p for p in changed if after['files'].get(p, {}).get('status', '??') != '??']
         if meta.get('git') and tracked and Path(meta['cwd']).is_dir():
             print('\n== current diff stat (tracked files above)')
-            print(os.fsdecode(git_bytes(meta.get('repo_key') or meta['cwd'], 'diff', '--stat',
+            print(os.fsdecode(git_bytes(meta.get('repo_key') or meta['cwd'], 'diff', '--no-ext-diff', '--no-textconv', '--stat',
                                         '--', *tracked, check=False, timeout=None)))
     print('\nlog:', run / 'codex.log')
 
@@ -699,7 +709,7 @@ def discover_runs(include_rejected=False, engine='codex'):
     paths = (p for r in roots(RUNS, engine) for p in r.glob('*/meta.json'))
     for path in sorted(paths, key=lambda p: p.parent.name, reverse=True):
         try:
-            meta = load(path)
+            meta = run_meta(path.parent)
         except (OSError, ValueError):
             continue
         # Admission is still undecided until the worker publishes its result.

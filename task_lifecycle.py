@@ -85,6 +85,9 @@ def runs_of(runs, name):
 
 def run_active(run, meta):
     from task_watch import worker_gone
+    if meta.get('engine') == 'gemini-app':
+        from task_gemini_app_process import recover
+        meta = recover(run, meta)
     if (run / 'exit_code').exists() or meta.get('admitted') is False and meta.get('status') in ('failed', 'rejected'):
         return False
     if not meta.get('pid'):
@@ -122,8 +125,9 @@ def handoff(prev_run, prev_meta, first_prompt, reason):
         return text if len(text) <= HANDOFF_CHARS else '...(前文省略)\n' + text[-HANDOFF_CHARS:]
     diff = ''
     if prev_meta.get('git') and Path(prev_meta['cwd']).is_dir():
-        p = subprocess.run(['git', '-C', prev_meta['cwd'], 'diff', '--stat'], capture_output=True, text=True, timeout=60)
-        diff = p.stdout[-3000:]
+        from task_audit import git_bytes
+        diff = os.fsdecode(git_bytes(prev_meta['cwd'], 'diff', '--no-ext-diff', '--no-textconv', '--stat',
+                                     check=False, timeout=60))[-3000:]
     original = (first_prompt if len(first_prompt) <= HANDOFF_CHARS
                 else first_prompt[:HANDOFF_CHARS] + '\n...(后文省略，完整内容见文件)')
     return (f'# 交接（{reason}，本会话是同一任务的新会话）\n\n'

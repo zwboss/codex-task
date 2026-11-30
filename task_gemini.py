@@ -67,7 +67,8 @@ def preamble():
 # ------------------------------------------------------------------ snapshots
 
 def _git(cwd, *args):
-    return subprocess.run(['git', '--no-optional-locks', '-C', str(cwd), *args], capture_output=True, text=True,
+    from task_audit import git_command, git_environment
+    return subprocess.run(git_command(cwd, *args), env=git_environment(), capture_output=True, text=True,
                           stdin=subprocess.DEVNULL)
 
 
@@ -85,7 +86,8 @@ def snapshot(src):
             if stash.returncode != 0:
                 raise ConfinementUnavailable(f'git stash create failed in {root}: {stash.stderr.strip()[-300:]}')
             rev = stash.stdout.strip() or 'HEAD'
-            archive = subprocess.Popen(['git', '-C', root, 'archive', rev], stdout=subprocess.PIPE,
+            from task_audit import git_command, git_environment
+            archive = subprocess.Popen(git_command(root, 'archive', rev), env=git_environment(), stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
             untar = subprocess.run(['tar', '-x', '-C', str(dest)], stdin=archive.stdout, capture_output=True)
             archive.stdout.close()

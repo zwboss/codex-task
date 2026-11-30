@@ -30,6 +30,24 @@ class AuditTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.repo, *args], text=True).strip()
 
+    def test_snapshot_disables_git_helpers_and_system_config(self):
+        popen = subprocess.Popen
+        calls = []
+
+        def observed(argv, *args, **kwargs):
+            if argv[0] == 'git':
+                calls.append(argv)
+                self.assertIn('core.fsmonitor=false', argv)
+                self.assertIn('core.hooksPath=/dev/null', argv)
+                self.assertEqual(kwargs['env']['GIT_CONFIG_NOSYSTEM'], '1')
+            return popen(argv, *args, **kwargs)
+
+        # subprocess.run and the streaming ignored-file inventory both reach Popen.
+        with patch('subprocess.Popen', side_effect=observed):
+            self.assertEqual(snapshot(self.meta, self.run.parent)['ignored_snapshot']['status'], 'complete')
+        self.assertTrue(any('status' in argv for argv in calls))
+        self.assertTrue(any('--ignored' in argv for argv in calls))
+
     def test_command_rules(self):
         for cmd in ('ssh prod ls', 'scp a b:c', 'rsync a b', 'sudo systemctl restart tmp',
                     'git -C /tmp commit -m x', 'git -C "path with spaces" commit -m x', 'git push', 'git tag v1', 'git reset --hard HEAD',

@@ -391,6 +391,8 @@ def worker(run, admit, finish_snapshot):
         _, ticks = process_state(meta['pid'])
         if ticks is not None:
             meta['pid_start_ticks'] = ticks
+        if meta.get('engine') == 'gemini-app':
+            save(run / 'meta.json', meta)
         if 'resources' in meta:
             from task_resources import unit_directory
             directory = unit_directory(meta['resources'])
@@ -416,7 +418,7 @@ def worker(run, admit, finish_snapshot):
             server = Server(run, meta, proc, events)
         server.loop()
         code = int(server.status != 'completed' or server.stopping)
-        reason = 'stopped' if server.stopping else server.reason
+        reason = (meta.get('app_stop_error') or 'stopped') if server.stopping else server.reason
     except WorkspaceBusy as error:
         failure_status, reason = 'rejected', str(error)
         print(reason, flush=True)
@@ -463,6 +465,10 @@ def worker(run, admit, finish_snapshot):
         if 'resources' in meta:
             from task_resources import usage
             meta['resources']['usage'] = usage(meta['resources'])
+        if stop_error := meta.get('app_stop_error'):
+            if not reason or stop_error not in reason:
+                reason = f'{reason}; {stop_error}' if reason else stop_error
+            code = 1
         atomic(run / 'result.md', server.last if server else '')
         with locked(run):
             meta.update(status=failure_status if code else 'done', reason=reason, ended_unix=time.time())

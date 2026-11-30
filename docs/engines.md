@@ -92,8 +92,9 @@ claude -p --output-format stream-json --verbose --tools Bash,Read,Grep,Glob --al
 
 `codex-task gemini-app install` 编译 Swift 桥接程序，将它安装到运行状态目录并通过 `launchctl bootstrap gui/<uid>` 加载用户 LaunchAgent。LaunchAgent 只在 Aqua 会话运行。手动给安装命令输出的 `gemini-app-bridge` 二进制授权辅助功能，打开并登录 Gemini App，按 ⌘H 隐藏，再运行 `codex-task gemini-app check`。安装预览使用 `install --print`。更新桥接二进制后，macOS 可能要求重新授权。
 
-- **连接和续接**。默认 socket 在 `$CODEX_TASK_RUNS` 的上一级目录，文件名为 `gemini-app.sock`，权限为 0600。可用 `CODEX_TASK_GEMINI_APP_SOCKET` 指定较短的自定义路径，安装和使用时保持一致。一次只有一个工作进程占用界面。续接优先用 App 对话号；App 未暴露对话号时，桥接只能复用当前仍打开的任务对话。界面切换或桥接重启后如果无法恢复，会新开普通对话，把保存的完整往来随下一条消息发送，事件记录 `task/notice`。
-- **本地动作**。App 每次用一个 JSON 块请求读文件、列目录、搜索文件内容或文件名、运行命令、写文件、应用统一 diff 或结束。每步结果作为消息送回 App。格式错误后补问一次，连续两次错误时保留最后一条文字回复。普通任务需经 `sandbox-exec` 启动本地工具，写入范围为 `--cwd`、显式 `--add-dir` 和本次运行的 `TMPDIR`。默认禁止网络，策略中的 `network_access` 可开放 IP 网络；本地 Unix socket 仍禁用。应用 `deny_read` 和已解析的路径屏蔽策略；有 `ops_root` 时，`--add-dir` 限于对应任务目录。链接工作树的 Git 元数据可能位于写入范围外。
+- **连接和续接**。默认 socket 在 `$CODEX_TASK_RUNS` 的上一级目录，文件名为 `gemini-app.sock`，权限为 0600。可用 `CODEX_TASK_GEMINI_APP_SOCKET` 指定较短的自定义路径，安装和使用时保持一致。socket 的父目录须由当前用户拥有且仅属主可写，连接双方校验对端 UID。同 UID 进程冒充桥接不在威胁范围内。一次只有一个工作进程占用界面。续接优先用 App 对话号，其次用桥接记住的当前对话。对话丢失时会新开普通对话并发送保存的往来，包括已落盘的未完成回答，同时记录 `task/notice`。
+- **本地动作**。App 每次用回答末尾唯一的 `action` 围栏请求读文件、列目录、搜索文件内容或文件名、运行命令、写文件、应用统一 diff 或结束。无围栏的整段 JSON 需要 `"protocol":"codex-task"`。每步结果作为消息送回 App。格式错误后补问一次，连续两次错误时保留最后一条文字回复。普通任务需经 `sandbox-exec` 启动本地工具，写入范围为 `--cwd`、显式 `--add-dir` 和本次运行的 `TMPDIR`。`.git`、worktree 指向的 Git 元数据目录以及共用的 Git 目录受写保护。默认禁止网络，策略中的 `network_access` 可开放 IP 网络，本地 Unix socket 仍禁用。应用 `deny_read` 和已解析的路径屏蔽策略，有 `ops_root` 时，`--add-dir` 限于对应任务目录。
+- **启动和停止**。桥接确认提交后才发布启动回执，提交后的回复增量持续落盘。等待 App 时可用 `send --interrupt` 替换待运行消息，用 `stop` 取消等待。运行中停止时，回执记录 App 已停止、原本空闲或无法确认。发现 worker 失联时，查询或写者准入会先结束登记的命令进程组，再写入失败回执。
 - **只读和审计**。`--readonly` 拒绝写文件和补丁，只放行 Gemini CLI 引擎已有的只读 shell 命令清单，同时由沙箱保护工作区。Gemini App 工作任务与 Codex 共用工作区写者锁，`--allow-concurrent` 可显式放开。它不计入 `max_concurrent`。运行结束前比较真实工作区快照，`audit` 使用同一套命令分析。
 - **模型和研究**。省略 `--model` 时用 App 当前模型，界面可读取的实际名称记入 `reported_model`。`--model` 要匹配 App 上的显示名称。单独写 `--model gemini-…` 仍选择 Antigravity CLI。`--deep-research` 选择研究工具、记录计划原文并自动确认，研究结果保存到 `result.md`。
 - **排查**。`codex-task gemini-app dump` 输出当前隐藏窗口的 AX 树，含角色、控件标识、标题和描述。普通对话、显式模型选择和研究功能依赖 App 版本和语言。桥接无法确认所需控件时返回 `UNSUPPORTED` 或具体的 AX 操作错误。界面仍在隐藏状态、出现新回答行且有复制按钮时，桥接才能确认回答结束。单条桥接 JSON 最多 16 MiB，超限的完整交接会报错。
@@ -138,6 +139,10 @@ Gemini、Claude 和 Gemini App 分别使用 `.engines/gemini/`、`.engines/claud
 仓库里的 `agy_ask.py` 是原来 `agy-ask` 的同步入口：参数（`--xhigh`、`--model`、`--name`、`--resume`、`--prompt`/`--prompt-file`、目录）、标准输出（只有答案文件的路径）和失败时的非零退出都不变。内部启动一个 Gemini 运行并等它结束；`--name` 只当标签，不占任务名，所以同名的 `codex-task start --task <名字> --new` 照样能建任务。它仍在 `$AGY_ASK_STATE`（默认 `~/.local/state/agy-ask/<时间>-<名字>/`）留下 `answer.md` 和带 `conversation`、`run` 的 `meta.json`，依赖这个目录的脚本不受影响；`--resume` 认新旧两种目录。
 
 ## 取舍
+
+- Gemini App 的宿主快照会对工作区文件计算哈希，包括策略 `deny_read` 命中的文件。文件内容留在宿主侧，模型只能经本地工具按策略读取。
+- `--add-dir` 与 Codex 一样只授予额外的可写范围，写者互斥和工作区快照仍以主工作区为准。扩展到额外目录另开任务处理。
+- 普通对话和 Deep Research 的 AX 正文容器与回答完成条件，等真机授权后用 `gemini-app dump` 核对。
 
 和另外两份独立方案（同一份任务单，分别由 Codex 的独立方案模型和 Gemini 给出）合并后的决定：
 

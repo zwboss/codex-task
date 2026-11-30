@@ -11,9 +11,18 @@ from task_io import load
 from task_shell import SENSITIVE, analyze, location, strongest
 
 
+def git_command(cwd, *args):
+    return ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+            '-C', cwd, *args]
+
+
+def git_environment():
+    return dict(os.environ, GIT_CONFIG_NOSYSTEM='1')
+
+
 def git_bytes(cwd, *args, data=None, check=True, timeout=300):
     import subprocess
-    return subprocess.run(['git', '--no-optional-locks', '-C', cwd, *args], input=data,
+    return subprocess.run(git_command(cwd, *args), input=data, env=git_environment(),
                           capture_output=True, timeout=timeout, check=check).stdout
 
 
@@ -61,10 +70,9 @@ def ignored_snapshot(root, runs, files):
     count = 0
     states = {}
     reason = None
-    cmd = ['git', '--no-optional-locks', '-C', root, 'ls-files', '--others',
-           '--ignored', '--exclude-standard', '-z']
+    cmd = git_command(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
     try:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        with subprocess.Popen(cmd, env=git_environment(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 tail = b''
                 while True:
@@ -432,7 +440,7 @@ def summarize(run, meta):
                 logged_targets.pop((thread, path), None)
                 if f['rule'] == 'redirect':
                     logs.add(path)
-        if findings:
+        if findings or (meta.get('engine') == 'gemini-app' and item['type'] == 'commandExecution'):
             for f in findings:
                 path, receipt_key = f.get('output_log'), 'units'
                 if len(logs) == 1 and f.get('resource_lookup'):
