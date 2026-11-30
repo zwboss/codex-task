@@ -90,9 +90,7 @@ claude -p --output-format stream-json --verbose --tools Bash,Read,Grep,Glob --al
 
 ## Gemini App 怎么跑
 
-`codex-task gemini-app install` 编译 Swift 桥接程序，将它安装到运行状态目录并通过 `launchctl bootstrap gui/<uid>` 加载用户 LaunchAgent。LaunchAgent 在 Aqua 会话中通过 `/bin/sh` 启动桥接，桥接运行期间 `sh` 一直是父进程。给 `/bin/sh` 授予一次辅助功能权限，打开并登录 Gemini App，按 ⌘H 隐藏，再运行 `codex-task gemini-app check`。安装预览使用 `install --print`。重新运行安装命令会改写直接启动桥接的旧 plist 并重新加载。
-
-需要 macOS 隐私权限的自建后台程序统一由 `/bin/sh` 启动，并由 `sh` 保持父进程身份直至程序退出。完全磁盘访问、辅助功能和屏幕录制权限按需一次性授予 `/bin/sh`。
+`codex-task gemini-app install` 编译 Swift 桥接程序，将它安装到运行状态目录并通过 `launchctl bootstrap gui/<uid>` 加载用户 LaunchAgent。LaunchAgent 在 Aqua 会话中通过 `/bin/sh` 启动桥接，桥接运行期间 `sh` 一直是父进程。给 `/bin/sh` 授予辅助功能权限，打开并登录 Gemini App，按 ⌘H 隐藏。桥接是否获得辅助功能权限，以 `codex-task gemini-app check` 的 `accessibility` 字段为准。安装预览使用 `install --print`。重新运行安装命令会改写直接启动桥接的旧 plist 并重新加载。
 
 - **连接和续接**。默认 socket 在 `$CODEX_TASK_RUNS` 的上一级目录，文件名为 `gemini-app.sock`，权限为 0600。可用 `CODEX_TASK_GEMINI_APP_SOCKET` 指定较短的自定义路径，安装和使用时保持一致。socket 的父目录须由当前用户拥有且仅属主可写，连接双方校验对端 UID。同 UID 进程冒充桥接不在威胁范围内。一次只有一个工作进程占用界面。续接优先用 App 对话号，其次用桥接记住的当前对话。对话丢失时会新开普通对话并发送保存的往来，包括已落盘的未完成回答，同时记录 `task/notice`。
 - **本地动作**。只解析回答末尾的独立动作块。所有动作都需要 `"protocol":"codex-task"`，包括 `action` 围栏中的 JSON。每步结果作为消息送回 App。统一 diff 的路径一律相对 `--cwd`，从仓库子目录启动也遵循这个规则。补丁预检拒绝会被 Git 跳过的目标，应用后没有实际修改也会报错。普通任务需经 `sandbox-exec` 启动本地工具，写入范围为 `--cwd`、显式 `--add-dir` 和本次运行的 `TMPDIR`。`.git`、worktree 指向的 Git 元数据目录以及共用的 Git 目录受写保护。默认禁止网络，策略中的 `network_access` 可开放 IP 网络，本地 Unix socket 仍禁用。应用 `deny_read` 和已解析的路径屏蔽策略，有 `ops_root` 时，`--add-dir` 限于对应任务目录。

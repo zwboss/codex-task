@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import shlex
 import socket
 import stat
@@ -17,18 +18,23 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from task_engines import EngineError
-from task_io import atomic, process_cmdline
+from task_io import atomic, process_cmdline, process_state
 from task_resources import setting
 
 LABEL = 'io.codex-task.gemini-app-bridge'
 INSTALL_HINT = 'hint: run `codex-task gemini-app install`, authorize /bin/sh in Accessibility, then run `codex-task gemini-app check`'
 MAX_LINE = 16 * 1024 * 1024
+LAUNCHCTL_TIMEOUT = 10
 
 
 class BridgeError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(f'{code}: {message}')
         self.code = code
+
+
+class BridgeConnectionError(BridgeError):
+    pass
 
 
 def socket_path(runs):
@@ -74,7 +80,9 @@ def connect(path):
             raise
         return sock
     except OSError as error:
-        raise BridgeError('ENGINE_NOT_FOUND', f'Gemini App bridge unavailable ({error.strerror or error}); {INSTALL_HINT}') from error
+        raise BridgeConnectionError(
+            'ENGINE_NOT_FOUND', f'Gemini App bridge unavailable ({error.strerror or error}); {INSTALL_HINT}'
+        ) from error
 
 
 def available(path):
@@ -190,8 +198,11 @@ def launch_agent_plist():
 def plist_program(plist):
     try:
         with plist.open('rb') as stream:
-            config = plistlib.load(stream)
-    except (OSError, ValueError, ExpatError):
+            try:
+                config = plistlib.load(stream)
+            except (AttributeError, ValueError, ExpatError):
+                return None
+    except OSError:
         return None
     args = config.get('ProgramArguments') if isinstance(config, dict) else None
     if isinstance(args, list) and args and isinstance(args[0], str):
@@ -202,20 +213,22 @@ def plist_program(plist):
 def bridge_arguments(binary, path):
     # A trapped signal interrupts the initial wait. Wait again in the trap
     # with signals ignored so the shell stays the parent until the child exits.
-    script = f"""child= stopping=
+    script = f"""child= pending_signal=
 stop() {{
     if [ -z "$child" ]; then
-        stopping=1
+        pending_signal=$1
         return
     fi
-    trap '' TERM INT
-    kill -TERM "$child" 2>/dev/null
+    trap '' TERM INT HUP
+    kill -s "$1" "$child" 2>/dev/null
     wait "$child"
+    if [ "$1" = HUP ]; then exit 129; fi
     exit 0
 }}
-trap stop TERM INT
+trap 'stop TERM' TERM INT
+trap 'stop HUP' HUP
 {shlex.quote(str(binary))} {shlex.quote(str(path))} & child=$!
-if [ -n "$stopping" ]; then stop; fi
+if [ -n "$pending_signal" ]; then stop "$pending_signal"; fi
 wait "$child" || exit "$?"; :"""
     return ['/bin/sh', '-c', script]
 
@@ -235,6 +248,56 @@ def parent_is_sh(pid, path):
         return argv[0] == b'/bin/sh' if argv else None
     except OSError:
         return None
+
+
+def launchctl(*args, timeout=LAUNCHCTL_TIMEOUT):
+    return subprocess.run(['/bin/launchctl', *args], capture_output=True, text=True, timeout=timeout)
+
+
+def running_process_start(pid):
+    try:
+        state, started = process_state(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return started if state not in (b'Z', b'X') else None
+
+
+def wait_for_agent(target, *, registered, old_process=None):
+    deadline = time.monotonic() + LAUNCHCTL_TIMEOUT
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status = launchctl('print', target, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return False
+        if (status.returncode == 0) == registered:
+            if old_process is None:
+                return True
+            pid, started = old_process
+            if running_process_start(pid) != started:
+                return True
+        time.sleep(min(.1, max(0, deadline - time.monotonic())))
+    return False
+
+
+def bootstrap_agent(bootstrap, target):
+    for attempt in range(2):
+        try:
+            launchctl(*bootstrap[1:]).check_returncode()
+            if wait_for_agent(target, registered=True):
+                return
+            failure = f'job {target} was still unregistered after {LAUNCHCTL_TIMEOUT} seconds'
+        except (OSError, subprocess.SubprocessError) as error:
+            failure = str(error)
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                failure = f'{failure}. launchctl reported: {error.stderr.strip()}'
+        if attempt == 0:
+            time.sleep(.2)
+    verify = shlex.join(['/bin/launchctl', 'print', target])
+    bootout = shlex.join(['/bin/launchctl', 'bootout', target])
+    raise EngineError('INSTALL_FAILED', f'LaunchAgent bootstrap failed after two attempts. {failure}. '
+                      f'Manual recovery from a logged-in macOS desktop session: inspect `{verify}`. '
+                      f'If the label is still registered, run `{bootout}` and wait for it to clear. '
+                      f'Run `{shlex.join(bootstrap)}` and verify with `{verify}`.', 3)
 
 
 def install(runs, print_only):
@@ -269,12 +332,23 @@ def install(runs, print_only):
         staged = binary.with_name(f'.{binary.name}-{uuid.uuid4().hex}')
         try:
             subprocess.run([*compile_[:-1], str(staged)], check=True)
-            if subprocess.run(['/bin/launchctl', 'print', target], capture_output=True).returncode == 0:
-                subprocess.run(['/bin/launchctl', 'bootout', target], check=True)
+            job = launchctl('print', target)
+            if job.returncode == 0:
+                old_process = None
+                # The label may disappear while the old process is still exiting.
+                if match := re.search(r'(?m)^[ \t]*pid = ([1-9][0-9]*)[ \t]*$', job.stdout):
+                    pid = int(match[1])
+                    if (started := running_process_start(pid)) is not None:
+                        old_process = (pid, started)
+                launchctl('bootout', target).check_returncode()
+                if not wait_for_agent(target, registered=False, old_process=old_process):
+                    raise EngineError('INSTALL_FAILED', f'old LaunchAgent {target} did not exit and release its label '
+                                      f'within {LAUNCHCTL_TIMEOUT} seconds after bootout. '
+                                      'Wait for it to exit, then run `codex-task gemini-app install` again.', 3)
             staged.replace(binary)
             atomic(plist, contents)
-            subprocess.run(bootstrap, check=True)
-        except (OSError, subprocess.CalledProcessError) as error:
+            bootstrap_agent(bootstrap, target)
+        except (OSError, subprocess.SubprocessError) as error:
             raise EngineError('INSTALL_FAILED', f'{error}; hint: install from a logged-in macOS desktop session', 3) from error
         finally:
             staged.unlink(missing_ok=True)
@@ -293,7 +367,8 @@ def admin(args, runs):
         message = str(error).split(': ', 1)[1]
         if args.bridge_action != 'check':
             raise EngineError(error.code, message, 3) from error
-        reply = dict(bridge=False, accessibility=None, ready=False, code=error.code, message=message)
+        reply = dict(bridge=not isinstance(error, BridgeConnectionError), accessibility=None, ready=False,
+                     code=error.code, message=message)
     if args.bridge_action == 'check':
         reply.setdefault('parent_path', None)
         reply['parent_is_sh'] = parent_is_sh(reply.pop('parent_pid', None), reply['parent_path'])

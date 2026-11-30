@@ -7,20 +7,27 @@ from pathlib import Path
 import plistlib
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 import gemini_app_bridge
-from task_engines import choose
+from task_engines import EngineError, choose
 from task_gemini_app_tools import Tools, apply_patch, parse_action, readonly_command
 from task_io import process_cmdline, process_state
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = ROOT / 'tests/fake_gemini_app_bridge.py'
+BAD_DATE_PLIST = b'''<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>ProgramArguments</key><array>
+<date>whatever</date>
+</array></dict></plist>
+'''
 
 
 class GeminiAppTests(unittest.TestCase):
@@ -181,6 +188,39 @@ class GeminiAppTests(unittest.TestCase):
 
     def read_config(self, op):
         return json.loads(self.cli('gemini-app', op).stdout)
+
+    def test_check_keeps_a_connected_bridge_visible_after_timeout(self):
+        stalled = self.base / 'stalled.sock'
+        request = gemini_app_bridge.request
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(stalled))
+            stalled.chmod(0o600)
+            listener.listen()
+            listener.settimeout(2)
+            with patch.dict(os.environ, dict(self.env, CODEX_TASK_GEMINI_APP_SOCKET=str(stalled))), \
+                    patch('gemini_app_bridge.request',
+                          side_effect=lambda path, op, **_: request(path, op, timeout=.1)), \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(EngineError) as error:
+                gemini_app_bridge.admin(SimpleNamespace(bridge_action='check'), self.runs)
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(2)
+                with connection.makefile('rb') as stream:
+                    self.assertEqual(json.loads(stream.readline())['op'], 'check')
+        self.assertEqual(error.exception.code, 3)
+        self.assertIn('TIMEOUT', str(error.exception))
+        reply = json.loads(output.getvalue())
+        self.assertTrue(reply['bridge'])
+        self.assertFalse(reply['ready'])
+        self.assertEqual(reply['code'], 'TIMEOUT')
+
+    def test_check_reports_unknown_program_for_a_malformed_plist(self):
+        plist = self.base / 'Library/LaunchAgents' / f'{gemini_app_bridge.LABEL}.plist'
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(BAD_DATE_PLIST)
+        reply = self.read_config('check')
+        self.assertTrue(reply['bridge'] and reply['ready'] and reply['accessibility'])
+        self.assertIsNone(reply['plist_program'])
 
     def test_socket_directory_and_peer_identity(self):
         # The live fake is a same-UID peer, including the Darwin getpeereid path.
@@ -591,6 +631,118 @@ class GeminiAppTests(unittest.TestCase):
         self.assertFalse(json.loads(reply.stdout)['started'])
 
 
+class LaunchAgentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name).resolve()
+        self.runs, self.socket = home / 'state/runs', home / 'app.sock'
+        self.binary = self.runs.parent / 'gemini-app-bridge'
+        environment = patch.dict(os.environ, HOME=str(home), CODEX_TASK_GEMINI_APP_SOCKET=str(self.socket))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.plist = gemini_app_bridge.launch_agent_plist()
+        self.plist.parent.mkdir(parents=True)
+        self.domain = f'gui/{os.getuid()}'
+        self.target = f'{self.domain}/{gemini_app_bridge.LABEL}'
+        self.commands = []
+        self.output = io.StringIO()
+        self.elapsed = 0
+
+    def install(self, respond):
+        def run(argv, **kwargs):
+            if argv[0] == '/usr/bin/swiftc':
+                Path(argv[-1]).write_text('compiled fixture')
+                return subprocess.CompletedProcess(argv, 0)
+            self.assertEqual(argv[0], '/bin/launchctl')
+            self.assertGreater(kwargs['timeout'], 0)
+            self.assertLessEqual(kwargs['timeout'], gemini_app_bridge.LAUNCHCTL_TIMEOUT)
+            self.commands.append(tuple(argv[1:]))
+            returncode, stdout, stderr = respond(argv[1])
+            return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+        def sleep(seconds):
+            self.elapsed += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: self.elapsed, sleep=sleep)
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch('gemini_app_bridge.subprocess.run', side_effect=run), \
+                patch('gemini_app_bridge.time', clock), contextlib.redirect_stdout(self.output):
+            gemini_app_bridge.install(self.runs, print_only=False)
+
+    def test_install_waits_for_label_and_old_process_then_confirms_registration(self):
+        legacy_program = self.runs.parent / 'old-state' / self.binary.name
+        self.plist.write_bytes(plistlib.dumps(dict(ProgramArguments=[str(legacy_program), str(self.socket)])))
+        statuses = iter([(0, '\tpid = 123\n'), (0, ''), (113, ''), (113, ''), (0, '')])
+
+        def respond(command):
+            if command == 'print':
+                code, stdout = next(statuses)
+                return code, stdout, ''
+            if command == 'bootout':
+                self.assertEqual(gemini_app_bridge.plist_program(self.plist), str(legacy_program))
+            if command == 'bootstrap':
+                self.assertEqual(gemini_app_bridge.plist_program(self.plist), '/bin/sh')
+                self.assertEqual(self.binary.read_text(), 'compiled fixture')
+            return 0, '', ''
+
+        with patch('gemini_app_bridge.process_state', side_effect=[(b'R', 9), (b'R', 9), ProcessLookupError()]):
+            self.install(respond)
+
+        job = ('print', self.target)
+        self.assertEqual(self.commands, [
+            job, ('bootout', self.target), job, job, job, ('bootstrap', self.domain, str(self.plist)), job,
+        ])
+        self.assertIn('Updated the existing LaunchAgent', self.output.getvalue())
+
+    def test_install_times_out_before_replacing_files_when_label_stays_registered(self):
+        self.binary.parent.mkdir()
+        self.binary.write_text('old binary')
+        old_plist = plistlib.dumps(dict(ProgramArguments=[str(self.binary), str(self.socket)]))
+        self.plist.write_bytes(old_plist)
+        with self.assertRaises(EngineError) as error:
+            self.install(lambda _: (0, '', ''))
+        self.assertEqual(error.exception.code, 3)
+        self.assertIn('did not exit and release its label within 10 seconds', str(error.exception))
+        self.assertAlmostEqual(self.elapsed, 10)
+        self.assertIn(('bootout', self.target), self.commands)
+        self.assertNotIn('bootstrap', [command[0] for command in self.commands])
+        self.assertEqual(self.plist.read_bytes(), old_plist)
+        self.assertEqual(self.binary.read_text(), 'old binary')
+        self.assertEqual(list(self.binary.parent.iterdir()), [self.binary])
+
+    def test_install_retries_bootstrap_once_and_verifies_success(self):
+        responses = iter([(113, '', ''), (5, '', 'busy'), (0, '', ''), (0, '', '')])
+        self.install(lambda _: next(responses))
+        bootstrap = ('bootstrap', self.domain, str(self.plist))
+        self.assertEqual(self.commands, [('print', self.target), bootstrap, bootstrap, ('print', self.target)])
+
+    def test_install_reports_both_bootstrap_failures_and_manual_recovery(self):
+        responses = iter([(113, '', ''), (5, '', 'busy'), (5, '', 'fixture bootstrap failure')])
+        with self.assertRaises(EngineError) as error:
+            self.install(lambda _: next(responses))
+        self.assertEqual(error.exception.code, 3)
+        message = str(error.exception)
+        self.assertIn('INSTALL_FAILED: LaunchAgent bootstrap failed after two attempts', message)
+        self.assertIn('fixture bootstrap failure', message)
+        self.assertIn(f'/bin/launchctl print {self.target}', message)
+        self.assertIn(f'/bin/launchctl bootout {self.target}', message)
+        self.assertIn(f'/bin/launchctl bootstrap {self.domain} {shlex.quote(str(self.plist))}', message)
+        self.assertEqual([command[0] for command in self.commands], ['print', 'bootstrap', 'bootstrap'])
+
+    def test_install_requires_registration_even_if_bootstrap_succeeds(self):
+        with self.assertRaises(EngineError) as error:
+            self.install(lambda command: (113 if command == 'print' else 0, '', ''))
+        self.assertIn('was still unregistered', str(error.exception))
+        self.assertEqual([command[0] for command in self.commands].count('bootstrap'), 2)
+
+    def test_install_replaces_a_malformed_plist(self):
+        self.plist.write_bytes(BAD_DATE_PLIST)
+        responses = iter([(113, '', ''), (0, '', ''), (0, '', '')])
+        self.install(lambda _: next(responses))
+        self.assertEqual(gemini_app_bridge.plist_program(self.plist), '/bin/sh')
+
+
 class DesktopToolTests(unittest.TestCase):
     def test_install_print_leaves_an_independent_home_tree_unchanged(self):
         for preexisting_library in (False, True):
@@ -625,42 +777,15 @@ class DesktopToolTests(unittest.TestCase):
                     self.assertIn('launchctl bootstrap gui/', reply.stdout)
                     self.assertEqual(tree(), before)
 
-    def test_install_rewrites_and_reloads_a_legacy_agent(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
-            home = Path(directory).resolve()
-            runs, socket = home / 'state/runs', home / 'app.sock'
-            binary = runs.parent / 'gemini-app-bridge'
-            legacy_program = home / 'old-state' / binary.name
-            env = dict(HOME=str(home), CODEX_TASK_GEMINI_APP_SOCKET=str(socket))
-            with patch.dict(os.environ, env):
-                plist = gemini_app_bridge.launch_agent_plist()
-                plist.parent.mkdir(parents=True)
-                plist.write_bytes(plistlib.dumps(dict(ProgramArguments=[str(legacy_program), str(socket)])))
-                self.assertEqual(gemini_app_bridge.plist_program(plist), str(legacy_program))
-                domain = f'gui/{os.getuid()}'
-                target = f'{domain}/{gemini_app_bridge.LABEL}'
-
-                def run(argv, **_):
-                    if argv[0] == '/usr/bin/swiftc':
-                        Path(argv[-1]).write_text('compiled fixture')
-                    if argv[1] == 'bootout':
-                        self.assertEqual(gemini_app_bridge.plist_program(plist), str(legacy_program))
-                    if argv[1] == 'bootstrap':
-                        self.assertEqual(gemini_app_bridge.plist_program(plist), '/bin/sh')
-                        self.assertEqual(binary.read_text(), 'compiled fixture')
-                    return subprocess.CompletedProcess(argv, 0)
-
-                with patch.object(sys, 'platform', 'darwin'), \
-                        patch('gemini_app_bridge.subprocess.run', side_effect=run) as run_mock, \
-                        contextlib.redirect_stdout(io.StringIO()) as output:
-                    gemini_app_bridge.install(runs, print_only=False)
-
-                self.assertEqual(run_mock.call_args_list[1:], [
-                    call(['/bin/launchctl', 'print', target], capture_output=True),
-                    call(['/bin/launchctl', 'bootout', target], check=True),
-                    call(['/bin/launchctl', 'bootstrap', domain, str(plist)], check=True),
-                ])
-                self.assertIn('Updated the existing LaunchAgent', output.getvalue())
+    def test_install_docs_use_the_reported_accessibility_result(self):
+        for name, heading in (('README.md', '用 Gemini 后台改代码'), ('docs/engines.md', 'Gemini App 怎么跑')):
+            with self.subTest(document=name):
+                section = (ROOT / name).read_text().split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
+                self.assertIn('通过 `/bin/sh` 启动桥接', section)
+                self.assertIn('一直是父进程', section)
+                self.assertRegex(section, r'`/bin/sh`[^。]*授权|`/bin/sh` 授予辅助功能权限')
+                self.assertIn('以 `codex-task gemini-app check` 的 `accessibility` 字段为准', section)
+                self.assertNotRegex(section, '一次即可|授予一次|一次性授予|完全磁盘访问|屏幕录制')
 
     def test_shell_forwards_signals_and_waits_for_the_child(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
@@ -679,12 +804,13 @@ if sys.argv[1] == 'fail':
     sys.exit(17)
 ready = Path(sys.argv[1])
 
-def stop(*_):
+def stop(signum, _):
     time.sleep(.2)
-    ready.with_suffix('.stopped').write_text(str(os.getppid()))
+    ready.with_suffix('.stopped').write_text(f'{{os.getppid()}} {{signum}}')
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGHUP, stop)
 started = ready.with_suffix('.starting')
 started.write_text(f'{{os.getpid()}} {{os.getppid()}}')
 started.replace(ready)
@@ -695,7 +821,9 @@ time.sleep(60)
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(failed.returncode, 17, failed.stderr)
 
-            for signum in (signal.SIGTERM, signal.SIGINT):
+            for signum, forwarded, status in ((signal.SIGTERM, signal.SIGTERM, 0),
+                                              (signal.SIGINT, signal.SIGTERM, 0),
+                                              (signal.SIGHUP, signal.SIGHUP, 129)):
                 with self.subTest(signal=signum):
                     socket = base / f"app ' fixture {signum}.sock"
                     args = gemini_app_bridge.bridge_arguments(bridge, socket)
@@ -708,8 +836,9 @@ time.sleep(60)
                             self.assertEqual(parent, shell.pid)
                             self.assertEqual(process_cmdline(shell.pid)[:2], [b'/bin/sh', b'-c'])
                             shell.send_signal(signum)
-                            self.assertEqual(shell.wait(timeout=5), 0)
-                            self.assertEqual(int(socket.with_suffix('.stopped').read_text()), shell.pid)
+                            self.assertEqual(shell.wait(timeout=5), status)
+                            self.assertEqual(list(map(int, socket.with_suffix('.stopped').read_text().split())),
+                                             [shell.pid, int(forwarded)])
                             with self.assertRaises(ProcessLookupError):
                                 os.kill(child, 0)
                         finally:

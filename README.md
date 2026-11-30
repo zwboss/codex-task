@@ -75,7 +75,7 @@ codex-task gemini-app install --print   # 可选，预览编译命令、LaunchAg
 codex-task gemini-app install
 ```
 
-LaunchAgent 通过 `/bin/sh` 启动桥接，桥接运行期间 `sh` 一直是父进程。在「系统设置 → 隐私与安全性 → 辅助功能」添加并启用 `/bin/sh`，授权一次即可，随后运行 `codex-task gemini-app check`。桥接在 Aqua 会话操作隐藏的 App，从后台 tmux 也可以派活。
+LaunchAgent 通过 `/bin/sh` 启动桥接，桥接运行期间 `sh` 一直是父进程。在「系统设置 → 隐私与安全性 → 辅助功能」为 `/bin/sh` 授权。桥接是否获得辅助功能权限，以 `codex-task gemini-app check` 的 `accessibility` 字段为准。桥接在 Aqua 会话操作隐藏的 App，从后台 tmux 也可以派活。
 
 ```bash
 repo="$PWD"
