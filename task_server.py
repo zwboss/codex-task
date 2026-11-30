@@ -407,6 +407,9 @@ def worker(run, admit, finish_snapshot):
         elif meta.get('engine') == 'claude':
             from task_claude import Driver
             server = Driver(run, meta, events)
+        elif meta.get('engine') == 'gemini-app':
+            from task_gemini_app import Driver
+            server = Driver(run, meta, events)
         else:
             proc = subprocess.Popen(meta['cmd'], cwd=meta['cwd'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             meta['server_pid'] = proc.pid

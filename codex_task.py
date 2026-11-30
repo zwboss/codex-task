@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Run and steer background model tasks: Codex (a private app-server connection), Gemini (--engine gemini, the
-Antigravity CLI, always read-only) or Claude (--engine claude, the Claude Code CLI: read-only reviews, each round
-a new session, attested like Codex reviews).
+"""Run and steer background model tasks with Codex, Gemini (Antigravity CLI),
+Claude (Claude Code CLI reviews), or the Gemini desktop app.
 
 start reads a prompt file. send accepts text or --message-file. Runs finish
 automatically after their last turn. Sending to a finished run creates a linked
@@ -42,7 +41,8 @@ DEFAULT_EFFORT = 'high'
 
 
 def known_runs():
-    for path in RUNS.glob('*/meta.json'):
+    from task_engines import roots
+    for path in (p for root in roots(RUNS, 'all') for p in root.glob('*/meta.json')):
         try:
             yield path.parent, load(path)
         except FileNotFoundError:
@@ -108,6 +108,36 @@ def run_dir(name):
     return p
 
 
+def control_run(name, engine):
+    from task_engines import engine_of, roots
+    from task_lifecycle import check_name, run_active, runs_of
+
+    p = Path(name)
+    directories = roots(RUNS, engine)
+    if p.is_absolute():
+        run = run_dir(name)
+        if engine != 'all' and engine_of(load(run / 'meta.json')) != engine:
+            sys.exit(f'run does not belong to engine {engine}: {name}')
+        return run
+    for root in directories:
+        if (root / p / 'meta.json').is_file():
+            return root / p
+    try:
+        check_name(name)
+    except SystemExit:
+        sys.exit(f'unknown run: {name}')
+    matches = []
+    for root in directories:
+        candidates = [(run, meta) for run, meta in runs_of(root, name) if status(run, meta) != 'rejected']
+        if candidates:
+            matches.append(next((run for run, meta in reversed(candidates) if run_active(run, meta)), candidates[-1][0]))
+    if len(matches) > 1:
+        sys.exit(f'task {name} exists in multiple engines; pass --engine or use a run ID')
+    if not matches:
+        sys.exit(f'unknown run or task: {name}')
+    return matches[0]
+
+
 class LaunchFailed(SystemExit):
     def __init__(self, meta):
         super().__init__(2)
@@ -167,8 +197,7 @@ def attest_command(a):
     meta = load(run / 'meta.json')
     from task_engines import CAPABILITIES
     if not CAPABILITIES[engine_of(meta)]['attest']:
-        raise EngineError('UNSUPPORTED', f'attest records Codex and Claude runs only; a {engine_of(meta)} run is not '
-                          'review evidence for a commit')
+        raise EngineError('UNSUPPORTED', f'{engine_of(meta)} cannot attest; hint: run a Codex or Claude review')
     before = load(run / 'before.json') if (run / 'before.json').exists() else None
     after = load(run / 'after.json') if (run / 'after.json').exists() else None
     code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
@@ -212,7 +241,19 @@ def start_run(a, *, prepare=None):
     if engine == 'claude' and a.role != 'review':
         raise EngineError('UNSUPPORTED', 'the Claude engine runs read-only reviews only: pass --role review --readonly '
                           '(see `codex-task engines`)')
-    binary = require(engine, CODEX)
+    if engine == 'gemini-app':
+        if a.role == 'review':
+            raise EngineError('UNSUPPORTED', 'Gemini App cannot attest to reviews; hint: use --role work for analysis '
+                              'or use a Codex or Claude review')
+        if a.fork:
+            raise EngineError('UNSUPPORTED', 'Gemini App cannot fork; hint: start with --new and include the needed context')
+        if a.effort:
+            raise EngineError('UNSUPPORTED', 'Gemini App has no --effort setting; hint: choose an App model with --model')
+        if (a.readonly or a.deep_research) and a.add_dir:
+            raise EngineError('UNSUPPORTED', 'a read-only Gemini App run cannot use --add-dir; hint: drop --add-dir')
+    elif a.deep_research:
+        raise EngineError('UNSUPPORTED', '--deep-research requires Gemini App; hint: use --engine gemini-app')
+    binary = require(engine, CODEX, RUNS)
     if engine == 'codex' and policy['max_concurrent']:
         # The limit is for local build and test load: read-only Gemini runs neither count nor are limited.
         from task_lifecycle import run_active
@@ -231,7 +272,7 @@ def start_run(a, *, prepare=None):
     if not prompt.strip():
         sys.exit('empty prompt')
     name = check_name(a.task)
-    readonly = a.readonly or engine in ('gemini', 'claude')
+    readonly = a.readonly or a.deep_research or engine in ('gemini', 'claude')
     if a.role == 'review' and not readonly:
         sys.exit('codex-task: --role review requires --readonly')
     if bound and (engine, model) != ('codex', bound):
@@ -250,12 +291,16 @@ def start_run(a, *, prepare=None):
         # Only the task's own directory under the policy's ops_root: everything else there may be live.
         root = policy['ops_root'] and Path(policy['ops_root']).expanduser().resolve()
         want = Path(extra).expanduser().resolve()
-        if policy['sandbox'] != 'workspace-write':
+        if engine != 'gemini-app' and policy['sandbox'] != 'workspace-write':
             sys.exit('codex-task: --add-dir 只在策略 sandbox=workspace-write 时有意义（完全访问模式下 Codex 本来就能写任何地方）')
-        if not root or want.parent != root or want.name != a.task:
+        if (root or engine != 'gemini-app') and (not root or want.parent != root or want.name != a.task):
             sys.exit(f"codex-task: --add-dir 只能是 <ops_root>/{a.task}（ops_root={policy['ops_root']}），"
                      f'不接受 {extra}')
-        want.mkdir(exist_ok=True)
+        if not want.is_dir():
+            if root:
+                want.mkdir(exist_ok=True)
+            else:
+                sys.exit(f'codex-task: --add-dir must be an existing directory: {extra}')
         writable.append(str(want))
     if a.confirm and a.role != 'review':
         sys.exit('codex-task: --confirm requires --role review')
@@ -279,21 +324,24 @@ def start_run(a, *, prepare=None):
         resume, parent, prefix = plan_start(runs, name, a.role, a.new, a.confirm, policy['review_rounds'], **gemini)
         return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
-                      writable=writable, fork=fork, engine=engine, binary=binary, required_model=bound or None)
+                      writable=writable, fork=fork, engine=engine, binary=binary, required_model=bound or None,
+                      deep_research=a.deep_research)
 
 
-def sandbox_settings(writable):
+def sandbox_settings(writable, engine='codex'):
     from task_policy import load as load_policy
     policy = load_policy()
     if policy['sandbox'] not in ('danger-full-access', 'workspace-write'):
         sys.exit(f"codex-task: 策略 sandbox 只能是 danger-full-access 或 workspace-write，不是 {policy['sandbox']}")
-    deny = [str(Path(x).expanduser()) for x in policy['deny_read']] if policy['sandbox'] == 'workspace-write' else []
+    deny = [str(Path(x).expanduser()) for x in policy['deny_read']
+            if engine == 'gemini-app' or policy['sandbox'] == 'workspace-write']
     return dict(sandbox=policy['sandbox'], network_access=bool(policy['network_access']),
                 writable_roots=list(writable), deny_read=deny)
 
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
-           task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None):
+           task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None,
+           deep_research=False):
     import hashlib
     import subprocess
     import uuid
@@ -316,6 +364,11 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     elif engine == 'claude':
         from task_claude import PERMISSION_MODE, TOOLS
         meta.update(engine=engine, cmd=[binary], sandbox=f"tools={','.join(TOOLS)};permission={PERMISSION_MODE};new-session")
+    elif engine == 'gemini-app':
+        from task_gemini_app import SANDBOX
+        meta.update(sandbox_settings(writable, engine))
+        meta.update(engine=engine, cmd=[binary], sandbox='App research' if deep_research else SANDBOX,
+                    deep_research=deep_research)
     else:
         meta.update(engine=engine, cmd=[binary], sandbox='plan+sandbox+snapshot')
     if readonly:
@@ -381,6 +434,10 @@ def status(run, meta):
     if (meta.get('admitted') is False and meta.get('status') == 'failed'
             and str(meta.get('reason')).startswith('workspace writer already active: ')):
         return 'rejected'
+    if meta.get('engine') == 'gemini-app' and meta.get('status') in ('starting', 'running', 'idle'):
+        from task_watch import worker_gone
+        if not (run / 'exit_code').exists() and worker_gone(meta):
+            return 'failed'
     if 'status' in meta:
         return meta['status']
     if (run / 'exit_code').exists():
@@ -396,7 +453,8 @@ def control(a, *, prepare=None):
     import uuid
 
     from task_engines import CAPABILITIES, EngineError, engine_of, root
-    run = run_dir(a.run)
+    from task_watch import worker_gone
+    run = control_run(a.run, a.engine)
     meta = load(run / 'meta.json')
     engine = engine_of(meta)
     mode = a.cmd
@@ -415,7 +473,9 @@ def control(a, *, prepare=None):
             sys.exit('empty message')
         mode = a.mode
     with locked(run):
-        if (run / 'exit_code').exists() or (run / 'closing').exists():
+        meta = load(run / 'meta.json')
+        if ((run / 'exit_code').exists() or (run / 'closing').exists() or
+                engine == 'gemini-app' and worker_gone(meta)):
             path = None
         else:
             if 'status' not in meta:
@@ -424,7 +484,7 @@ def control(a, *, prepare=None):
                 raise EngineError('UNSUPPORTED', f'a {engine} run takes no messages: each review round is a new session '
                                   '(start another round instead)')
             if mode == 'send' and not CAPABILITIES[engine]['steer']:
-                raise EngineError('UNSUPPORTED', f'{engine} cannot take a message during a turn: use --queue (after '
+                raise EngineError('UNSUPPORTED', f'{engine} cannot take a message during a turn; hint: use --queue (after '
                                   'this turn) or --interrupt (end this turn and start one with this message)')
             if prepare:
                 # Capture the tail (or prior cursor) before the worker can process this send.
@@ -439,6 +499,8 @@ def control(a, *, prepare=None):
                               '(start another round instead)')
         deadline = time.monotonic() + 630
         while not (run / 'exit_code').exists():
+            if engine == 'gemini-app' and worker_gone(meta):
+                break
             if time.monotonic() >= deadline:
                 sys.exit(f'run did not finish closing: {run}')
             time.sleep(.1)
@@ -453,12 +515,18 @@ def control(a, *, prepare=None):
         from task_engines import require
         from task_lifecycle import plan_send, task_lock
         same = dict(prepare=prepare, writable=meta.get('writable_roots', ()), engine=engine,
-                    binary=require(engine, CODEX))
+                    binary=require(engine, CODEX, RUNS), deep_research=meta.get('deep_research', False))
+        if engine == 'gemini-app':
+            same['allow_concurrent'] = meta.get('allow_concurrent', False)
         if not meta.get('task'):
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
                           meta.get('label'), meta.get('readonly', False), **same)
         runs = root(RUNS, engine)
         with task_lock(runs, meta['task']):
+            if engine == 'gemini-app':
+                from task_lifecycle import task_dir
+                if (task_dir(runs) / f"{meta['task']}.closed").exists():
+                    sys.exit(f"task {meta['task']} is closed; use start --engine gemini-app --task {meta['task']} to reopen")
             plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine != 'codex' else {}))
             from task_policy import load as load_policy
             bound = load_policy()['review_model'] if meta.get('role') == 'review' else None
@@ -472,6 +540,8 @@ def control(a, *, prepare=None):
             sys.exit(f'control receipt timed out; check {ack} before retrying')
         if (run / 'exit_code').exists() and not ack.exists():
             sys.exit(f"control failed: {load(run / 'meta.json').get('reason')}")
+        if engine == 'gemini-app' and worker_gone(meta) and not ack.exists():
+            sys.exit('control failed: worker disappeared before acknowledging the request')
         time.sleep(.05)
     result = load(ack)
     if 'error' in result:
@@ -507,6 +577,8 @@ def progress(a):
                 message = item.get('text', '')[-800:]
         elif method == 'item/agentMessage/delta':
             message = (message + p['delta'])[-800:]
+        elif method == 'item/agentMessage/snapshot':
+            message = p['text'][-800:]
         elif method == 'turn/plan/updated':
             plan = p['plan']
         elif method == 'thread/tokenUsage/updated':
@@ -527,10 +599,17 @@ def progress(a):
 
 def wait(a):
     run = run_dir(a.run)
+    meta = load(run / 'meta.json')
+    if meta.get('engine') == 'gemini-app':
+        from task_watch import worker_gone
     deadline = time.time() + a.timeout
     while time.time() < deadline:
         if (run / 'exit_code').exists():
             break
+        if meta.get('engine') == 'gemini-app':
+            meta = load(run / 'meta.json')
+            if worker_gone(meta):
+                break
         time.sleep(min(.25, max(0, deadline - time.time())))
     meta = json.loads((run / 'meta.json').read_text())
     done = (run / 'exit_code').exists()
@@ -580,10 +659,14 @@ def report(a):
     print(json.dumps(data, ensure_ascii=False, indent=1))
     if a.cmd == 'audit':
         return
-    print('== run'); print(json.dumps({k: meta.get(k) for k in (
+    details = {k: meta.get(k) for k in (
         'run', 'cwd', 'session_id', 'reported_model', 'reported_reasoning_effort', 'reported_sandbox',
-        'resumed_from', 'forked_from', 'parent_run', 'started_at', 'status', 'reason', 'label', 'readonly', 'readonly_verdict', 'readonly_violation',
-        'prompt_sha256', 'first_user_message_sha256')}, ensure_ascii=False, indent=1))
+        'resumed_from', 'forked_from', 'parent_run', 'started_at', 'reason', 'label', 'readonly', 'readonly_verdict',
+        'readonly_violation', 'prompt_sha256', 'first_user_message_sha256')}
+    if meta.get('engine') == 'gemini-app':
+        details.update(app_conversation_id=meta.get('app_conversation_id'), deep_research=meta.get('deep_research'))
+    print('== run')
+    print(json.dumps(dict(details, status=status(run, meta)), ensure_ascii=False, indent=1))
     if 'resources' in meta:
         print('== resources'); print(json.dumps(meta['resources'], ensure_ascii=False, indent=1))
     for child in continuations(run):
@@ -668,17 +751,19 @@ def tasks_command(a):
 
 def close_command(a):
     from task_engines import root
-    from task_lifecycle import TaskError, check_name, close, run_active, runs_of, task_dir
+    from task_lifecycle import TaskError, check_name, close, run_active, runs_of, task_dir, task_lock
     if a.engine != 'codex':
         # Nothing to archive: the CLI keeps its own conversations. The task just stops being continued.
         runs = root(RUNS, a.engine)
-        history = runs_of(runs, check_name(a.task))
-        if not history:
-            raise TaskError(f'unknown task {a.task}')
-        busy = [r.name for r, m in history if run_active(r, m)]
-        if busy:
-            raise TaskError(f'task {a.task} still has running runs: {", ".join(busy)}; stop or wait first')
-        save(task_dir(runs) / f'{a.task}.closed', dict(closed_unix=time.time()))
+        name = check_name(a.task)
+        with task_lock(runs, name):
+            history = runs_of(runs, name)
+            if not history:
+                raise TaskError(f'unknown task {name}')
+            busy = [r.name for r, m in history if run_active(r, m)]
+            if busy:
+                raise TaskError(f'task {name} still has running runs: {", ".join(busy)}; stop or wait first')
+            save(task_dir(runs) / f'{name}.closed', dict(closed_unix=time.time()))
     else:
         for line in close(RUNS, CODEX, check_name(a.task)):
             print(json.dumps(line, ensure_ascii=False))
@@ -686,6 +771,14 @@ def close_command(a):
 
 
 def sweep_command(a):
+    if a.engine == 'gemini-app':
+        from task_engines import root
+        from task_gemini_app import sweep
+        lines = list(sweep(root(RUNS, a.engine), a.apply, a.limit))
+        for line in lines:
+            print(json.dumps(line, ensure_ascii=False))
+        print(f"{'applied' if a.apply else 'dry run'}: {len(lines)} leftover temporary directory/directories")
+        return
     if a.engine == 'gemini':
         from task_gemini import sweep_snapshots
         lines = sweep_snapshots(a.apply)
@@ -734,14 +827,22 @@ def positive_int(value):
     return n
 
 
-def add_engine_filter(parser):
-    parser.add_argument('--engine', choices=('codex', 'gemini', 'claude', 'all'), default='codex',
-                        help='which engine\'s runs (default codex)')
+def add_engine_filter(parser, default='codex'):
+    from task_engines import ENGINES
+    parser.add_argument('--engine', choices=(*ENGINES, 'all'), default=default,
+                        help=f'which engine\'s runs (default {default})')
 
 
 def engines_command(_):
     from task_engines import describe
-    print(json.dumps(describe(CODEX), indent=1))
+    print(json.dumps(describe(CODEX, RUNS), indent=1))
+
+
+def gemini_app_command(a):
+    from gemini_app_bridge import admin
+    if a.bridge_action == 'install' and not a.print_only and os.environ.get('CODEX_TASK_WORKER'):
+        sys.exit('codex-task: run gemini-app install outside a codex-task worker')
+    admin(a, RUNS)
 
 
 def add_watch_options(parser):
@@ -751,6 +852,7 @@ def add_watch_options(parser):
 
 
 def main(argv=None):
+    from task_engines import ENGINES
     argv = sys.argv[1:] if argv is None else argv
     # Monitors redirect stdout. argparse otherwise imports shutil (and its
     # archive codecs) to discover the fallback width on every short query.
@@ -763,7 +865,7 @@ def main(argv=None):
     # Only build the selected parser on the hot query path. Global help and
     # unknown commands retain the complete command list.
     commands = ('start', 'find', 'template', 'audit', 'wait', 'watch', 'report', 'list', 'progress', 'send', 'stop',
-                'interrupt', 'tasks', 'close', 'sweep', 'engines')
+                'interrupt', 'tasks', 'close', 'sweep', 'engines', 'attest', 'gemini-app')
     selected = argv[0] if argv and argv[0] in commands else None
     if selected is None or selected == 'start':
         s = sub.add_parser('start', help='start a detached task from a prompt file')
@@ -777,7 +879,7 @@ def main(argv=None):
                             'the source session is left as it is')
         s.add_argument('--role', choices=('work', 'review'), default='work',
                        help='review always gets a fresh session and is archived after it ends (needs --readonly)')
-        s.add_argument('--engine', choices=('codex', 'gemini', 'claude'),
+        s.add_argument('--engine', choices=ENGINES,
                        help='model backend (default codex; a --model named gemini-* or claude-* implies that engine); '
                             'gemini runs are read-only, claude runs are read-only reviews (--role review), each its '
                             'own task history')
@@ -790,6 +892,7 @@ def main(argv=None):
         s.add_argument('--confirm', action='store_true',
                        help='the one extra review round, only for fixes made after the second round')
         s.add_argument('--allow-concurrent', action='store_true', help='explicitly bypass workspace writer exclusion')
+        s.add_argument('--deep-research', action='store_true', help='run Gemini App Deep Research')
         add_watch_options(s)
         s.set_defaults(func=request_with_watch, request=start_run)
     if selected is None or selected == 'find':
@@ -844,9 +947,10 @@ def main(argv=None):
         p.set_defaults(func=progress)
     if selected is None or selected == 'send':
         p = sub.add_parser('send', help='steer the active turn or resume a completed run')
-        p.add_argument('run')
+        p.add_argument('run', metavar='RUN_OR_TASK')
         p.add_argument('message', nargs='?')
-        p.add_argument('--message-file', help='read the message from a UTF-8 file')
+        p.add_argument('--message-file', '--prompt-file', help='read the message from a UTF-8 file')
+        add_engine_filter(p, default='all')
         g = p.add_mutually_exclusive_group()
         g.add_argument('--queue', dest='mode', action='store_const', const='queue', help='start a turn after the current turn')
         g.add_argument('--interrupt', dest='mode', action='store_const', const='replace', help='interrupt then start a new turn')
@@ -855,7 +959,8 @@ def main(argv=None):
     if selected is None or selected in ('stop', 'interrupt'):
         for op, help_text in [('stop', 'interrupt, discard the queue and close'), ('interrupt', 'interrupt the current turn')]:
             p = sub.add_parser(op, help=help_text)
-            p.add_argument('run')
+            p.add_argument('run', metavar='RUN_OR_TASK')
+            add_engine_filter(p, default='all')
             p.set_defaults(func=control)
     if selected is None or selected == 'attest':
         p = sub.add_parser('attest', help='print the stable review record (JSON) a commit hook checks')
@@ -868,18 +973,26 @@ def main(argv=None):
     if selected is None or selected == 'close':
         p = sub.add_parser('close', help='mark a task finished and archive all its sessions')
         p.add_argument('task')
-        p.add_argument('--engine', choices=('codex', 'gemini', 'claude'), default='codex', help='whose history of the task')
+        p.add_argument('--engine', choices=ENGINES, default='codex', help='whose history of the task')
         p.set_defaults(func=close_command)
     if selected is None or selected == 'sweep':
         p = sub.add_parser('sweep', help='archive finished review, closed and idle sessions (dry run unless --apply)')
         p.add_argument('--apply', action='store_true', help='really archive; without it only print what would happen')
         p.add_argument('--limit', type=int, help='stop after this many sessions (for a careful first pass)')
-        p.add_argument('--engine', choices=('codex', 'gemini'), default='codex',
-                       help='gemini: remove leftover snapshots of runs that ended')
+        p.add_argument('--engine', choices=('codex', 'gemini', 'gemini-app'), default='codex',
+                       help='gemini: remove leftover snapshots; gemini-app: remove leftover tool temp directories')
         p.set_defaults(func=sweep_command)
     if selected is None or selected == 'engines':
         sub.add_parser('engines', help='what each engine can do and whether its CLI is installed (JSON)').set_defaults(
             func=engines_command)
+    if selected is None or selected == 'gemini-app':
+        p = sub.add_parser('gemini-app', help='manage the Aqua bridge for Gemini App')
+        app = p.add_subparsers(dest='bridge_action', required=True)
+        install = app.add_parser('install', help='compile and bootstrap the LaunchAgent')
+        install.add_argument('--print', dest='print_only', action='store_true', help='preview commands and plist')
+        app.add_parser('check', help='check the bridge, Accessibility permission, and App readiness')
+        app.add_parser('dump', help='dump the hidden App window accessibility tree')
+        p.set_defaults(func=gemini_app_command)
     if os.environ.get('CODEX_TASK_WORKER') and a_cmd(argv) in WORKER_REFUSED:
         sys.exit('codex-task: 在 Codex 任务内部不能启动或操控任务（审查和后续轮次由 Claude 安排）。'
                  '把需要的审查或后续工作写进最终报告。')

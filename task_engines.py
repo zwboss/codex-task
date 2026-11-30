@@ -1,7 +1,6 @@
-"""Which model backend a run uses, what each one can do, and how readers see the neutral events of the engines
-that are not Codex (Gemini, Claude).
+"""Engine selection, capabilities, and the shared view of neutral task events.
 
-A run's engine is fixed at start (meta.json `engine`; records without it are Codex). Gemini and Claude runs live
+A run's engine is fixed at start (meta.json `engine`; records without it are Codex). Other engines live
 under <runs>/.engines/<engine>/, so a task name has a separate history per engine and an older codex-task that
 scans <runs>/*/meta.json never mistakes them for Codex runs.
 """
@@ -9,7 +8,7 @@ import os
 import shutil
 from pathlib import Path
 
-ENGINES = ('codex', 'gemini', 'claude')
+ENGINES = ('codex', 'gemini', 'claude', 'gemini-app')
 CAPABILITIES = {
     'codex': dict(write=True, fork=True, steer=True, queue=True, interrupt=True, rollover=True, archive=True, attest=True,
                   roles=('work', 'review')),
@@ -18,6 +17,8 @@ CAPABILITIES = {
     # one read-only review per run, each in a new session: no messages, no continuation
     'claude': dict(write=False, fork=False, steer=False, queue=False, interrupt=True, rollover=False, archive=False,
                    attest=True, roles=('review',)),
+    'gemini-app': dict(write=True, fork=False, steer=False, queue=True, interrupt=True, rollover=False, archive=False,
+                       attest=False, deep_research=True, roles=('work',)),
 }
 IMPLIED = (('gemini-', 'gemini'), ('claude-', 'claude'))   # a model name that names its engine
 
@@ -53,6 +54,8 @@ def default_model(engine, default_codex_model):
     if engine == 'claude':
         from task_claude import DEFAULT_MODEL
         return DEFAULT_MODEL
+    if engine == 'gemini-app':
+        return None
     return default_codex_model
 
 
@@ -60,7 +63,7 @@ def choose(engine, model, default_codex_model):
     """(engine, model) from --engine and --model. A model named gemini-* implies Gemini, claude-* implies Claude; a
     contradiction is refused."""
     implied = next((e for prefix, e in IMPLIED if model and model.startswith(prefix)), None)
-    if engine and implied and engine != implied:
+    if engine and implied and engine not in (implied, 'gemini-app'):
         raise EngineError('UNSUPPORTED', f'--engine {engine} cannot run model {model}')
     engine = engine or implied or 'codex'
     return engine, model or default_model(engine, default_codex_model)
@@ -88,8 +91,11 @@ def claude_binary():
     return shutil.which('claude')
 
 
-def require(engine, codex_binary):
+def require(engine, codex_binary, runs=None):
     """The engine's CLI path; ENGINE_NOT_FOUND (exit 3) without it. Nothing about the other engines is touched."""
+    if engine == 'gemini-app':
+        from gemini_app_bridge import require as require_bridge
+        return require_bridge(runs)
     if engine == 'claude':
         path = claude_binary()
         if not path:
@@ -112,10 +118,13 @@ def require(engine, codex_binary):
     return path
 
 
-def describe(codex_binary):
-    """What `codex-task engines` prints: capabilities and whether each CLI is installed (no login probe)."""
+def describe(codex_binary, runs):
+    """Capabilities and local availability, without a login probe."""
+    from gemini_app_bridge import available, socket_path
+
+    socket = socket_path(runs)
     found = dict(codex=codex_binary if os.access(codex_binary, os.X_OK) else None, gemini=agy_binary(),
-                 claude=claude_binary())
+                 claude=claude_binary(), **{'gemini-app': str(socket) if available(socket) else None})
     return {e: dict(capabilities=CAPABILITIES[e], binary=found[e], default_model=default_model(e, None)) for e in ENGINES}
 
 
@@ -137,15 +146,28 @@ def view(obj):
             done['error'] = dict(message=p['error'])
         return dict(method='turn/completed', params=dict(base, turn=done), **stamp)
     if method == 'task/message':
+        if p.get('partial'):
+            return dict(method='item/agentMessage/snapshot', params=dict(base, text=p.get('text', '')), **stamp)
         item = dict(type='agentMessage', id=p.get('id'), text=p.get('text', ''))
         return dict(method='item/completed', params=dict(base, turnId=turn, item=item), **stamp)
+    if method == 'task/research_plan':
+        plan = [dict(step=p['text'], status='approved_for_submission')]
+        return dict(method='turn/plan/updated', params=dict(base, turnId=turn, plan=plan), **stamp)
+    if method == 'task/tool' and p.get('name') in ('write', 'patch'):
+        if p.get('status') == 'denied':
+            return dict(method='task/notice', params=dict(base, kind='denied', message='denied: ' + p['name']), **stamp)
+        if p.get('status') == 'completed' and p.get('path'):
+            item = dict(type='fileChange', id=p.get('id'), status='completed', changes=[dict(path=p['path'])])
+            return dict(method='item/completed', params=dict(base, turnId=turn, item=item), **stamp)
     if method == 'task/command':
         if p.get('status') == 'denied':
             return dict(method='task/notice', params=dict(base, kind='denied', message='denied: ' + p.get('command', '')),
                         **stamp)
         item = dict(type='commandExecution', id=p.get('id'), command=p.get('command', ''), cwd=p.get('cwd'))
         ok = p.get('status') == 'completed'
-        item.update(exitCode=0 if ok else None, status='completed' if ok else 'failed')
+        item.update(exitCode=p.get('exit_code', 0 if ok else None), status='completed' if ok else 'failed')
+        if 'duration_ms' in p:
+            item['durationMs'] = p['duration_ms']
         return dict(method='item/completed', params=dict(base, turnId=turn, item=item), **stamp)
     return obj
 

@@ -204,6 +204,10 @@ class Milestones:
         elif method in ('error', 'thread/realtime/error') or obj.get('error'):
             error = detail(p.get('error') or obj.get('error') or p)
             output('error', error, fields='retrying ' if p.get('willRetry') else '')
+        elif method == 'item/agentMessage/snapshot':
+            text = p.get('text', '').strip()
+            if text:
+                output('agent', text[-self.limit:], fields='partial ')
         elif method == 'item/completed':
             item = p['item']
             if item['type'] == 'agentMessage' and item.get('text', '').strip():

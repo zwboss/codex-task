@@ -35,6 +35,8 @@ WORKER_ENV = frozenset("""
     CODEX_TASK_MEMORY_MIB CODEX_TASK_NICE
     CODEX_TASK_SNAPSHOT_DIR CODEX_TASK_GEMINI_PREAMBLE CODEX_TASK_GEMINI_TIMEOUT
     CODEX_TASK_CLAUDE_TIMEOUT CODEX_TASK_IGNORED_SECONDS
+    CODEX_TASK_GEMINI_APP_TIMEOUT CODEX_TASK_GEMINI_APP_RESEARCH_TIMEOUT CODEX_TASK_GEMINI_APP_STEPS
+    CODEX_TASK_GEMINI_APP_COMMAND_TIMEOUT CODEX_TASK_GEMINI_APP_OUTPUT_BYTES
 """.split())
 
 
@@ -281,6 +283,11 @@ def launch_worker(run, meta, cli):
         # No mount namespace here (e.g. macOS): Codex's own permission profile hides the paths instead.
         mask = dict(mechanism='codex permission profile (deny_read)', requested=meta['deny_read'],
                     effective=meta['deny_read'], detail=None, status='profile')
+    if meta.get('engine') == 'gemini-app':
+        meta['masked_paths'] = paths
+        masked = list(dict.fromkeys([*paths, *meta['deny_read']]))
+        mask = dict(mechanism='macOS sandbox-exec' if not meta.get('deep_research') else 'no local tools',
+                    requested=masked, effective=masked, detail=None, status='profile' if masked else 'empty')
     resources['path_mask'] = mask
     meta['resources'] = resources
     save(run / 'meta.json', meta)

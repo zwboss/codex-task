@@ -1,6 +1,6 @@
 # codex-task
 
-在后台跑模型任务的命令行工具，有三个引擎：Codex（默认）、Gemini（`--engine gemini`，Antigravity CLI，只读）和 Claude（`--engine claude`，Claude Code CLI，只做只读审查，回执和 Codex 审查相同）。一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
+在后台跑模型任务的命令行工具，有四个引擎：Codex（默认）、Gemini（`--engine gemini`，Antigravity CLI，只读）、Claude（`--engine claude`，Claude Code CLI，只做只读审查）和 Gemini App（`--engine gemini-app`，用 macOS 桌面 App 执行工作任务）。一个任务一个名字，同一任务的多轮自动复用会话（上下文太满时自动换新会话并带交接），审查轮每次新开只读会话，事后能查看 Codex 执行过的每条命令。适合由人或 Claude 这类代理来派活、跟进、审查。
 
 ## 环境要求
 
@@ -68,32 +68,35 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 
 ## 用 Gemini 后台改代码
 
-`agy-task` 和 `gemini-app-task` 可以改代码，各自保存运行记录。只读咨询使用 `agy-ask` 或 `codex-task --engine gemini`。
+在 macOS 上登录 Gemini App，按 ⌘H 隐藏窗口。使用以下命令安装桥接程序。
 
-- `agy-task` 需要已登录的 Antigravity CLI。它在指定项目里启用 Antigravity 的终端沙箱，使用其原生工具读文件、改代码和运行允许的测试。需要交互审批的工具可能被 Antigravity 拒绝，可在报告里查看。
-- `gemini-app-task` 需要 macOS 桌面会话、已登录的 Gemini App 和辅助功能权限。它把 `--file` 指定的 UTF-8 文件交给隐藏的 Gemini App，核对补丁范围后写回项目。`--file` 可重复，现有文件内容合计最多 24 KB。
+```bash
+codex-task gemini-app install --print   # 可选，预览编译命令、LaunchAgent 配置和加载命令
+codex-task gemini-app install
+```
+
+在「系统设置 → 隐私与安全性 → 辅助功能」添加并启用安装命令输出的 `gemini-app-bridge` 二进制，随后运行 `codex-task gemini-app check`。桥接在 Aqua 会话操作隐藏的 App，从后台 tmux 也可以派活。
+
+```bash
+repo="$PWD"
+codex-task start --engine gemini-app --task fix-login --new --cwd "$repo" --prompt-file brief.md --watch --cursor claude
+codex-task send fix-login --prompt-file more.md
+codex-task start --engine gemini-app --task q1 --new --readonly --cwd "$repo" --prompt-file ask.md
+codex-task start --engine gemini-app --task r1 --new --deep-research --cwd "$repo" --prompt-file topic.md
+```
+
+工作任务可以读写项目、打补丁和跑测试。运行中追加任务用 `send --queue`，要立刻打断并改做另一件事用 `send --interrupt`。只问一句时，可以把仓库里的 `gemini-app-ask` 链接到 PATH，直接运行 `gemini-app-ask "问题"`。普通任务、模型选择和 Deep Research 都依赖 App 暴露的辅助功能控件。详见 [引擎能力、沙箱与排查方法](docs/engines.md#gemini-app-怎么跑)。
+
+已使用 Antigravity CLI 后台改代码的用户可以继续使用 `agy-task`。
 
 ```bash
 ln -s ~/.local/share/codex-task/agy-task ~/.local/bin/agy-task
-ln -s ~/.local/share/codex-task/gemini-app-task ~/.local/bin/gemini-app-task
-# 仅 gemini-app-task 需要下面的 macOS 辅助程序
-swiftc -O ~/.local/share/codex-task/gemini_app_ask.swift -o ~/.local/bin/gemini-app-ask
-gemini-app-ask --check-access
-```
-
-若权限检查未通过，在 macOS「系统设置 → 隐私与安全性 → 辅助功能」授权运行命令的应用。Gemini 窗口可见时，先用 `⌘H` 隐藏。
-
-```bash
-run=$(agy-task start ~/code/myrepo --prompt '修复登录失败并运行相关测试')
+run=$(agy-task start "$repo" --prompt-file brief.md)
 agy-task wait "$run"
 agy-task report "$run"
-
-run=$(gemini-app-task start ~/code/myrepo --file src/login.py --prompt-file task.md)
-gemini-app-task wait "$run"
-gemini-app-task report "$run"
 ```
 
-`start` 返回运行 ID。用对应命令的 `status`、`wait`、`report` 和 `list` 查询，运行记录位于 `~/.local/state/agy-task` 和 `~/.local/state/gemini-app-task`。
+`agy-task` 还支持 `status`、`list`，运行记录位于 `~/.local/state/agy-task`。
 
 ## 可选：策略文件
 
