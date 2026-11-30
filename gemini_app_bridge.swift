@@ -164,7 +164,7 @@ func openHiddenApp() throws -> NSRunningApplication {
 func requireAccessibility() throws {
     guard AXIsProcessTrusted() else {
         throw BridgeFailure("ACCESSIBILITY_REQUIRED",
-                            "Grant Accessibility access to the gemini-app-bridge binary in System Settings.")
+                            "Grant Accessibility access to /bin/sh in System Settings.")
     }
 }
 
@@ -451,7 +451,14 @@ final class Bridge {
         let trusted = AXIsProcessTrusted()
         let existing = runningApp()
         let installed = existing != nil || NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil
-        var response: [String: Any] = ["bridge": true, "accessibility": trusted, "installed": installed,
+        let parent = getppid()
+        // PROC_PIDPATHINFO_MAXSIZE is a C expression macro unavailable in Swift.
+        var parentPath = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let path: String? = proc_pidpath(parent, &parentPath, UInt32(parentPath.count)) > 0
+            ? String(decoding: parentPath.prefix(while: { $0 != 0 }), as: UTF8.self) : nil
+        var response: [String: Any] = ["bridge": true, "accessibility": trusted,
+                                       "parent_pid": parent, "parent_path": path as Any? ?? NSNull(),
+                                       "installed": installed,
                                        "running": existing != nil, "hidden": existing.map { $0.isHidden && !$0.isActive } ?? false,
                                        "logged_in": NSNull(), "ready": false]
         do {

@@ -14,13 +14,14 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from task_engines import EngineError
-from task_io import atomic
+from task_io import atomic, process_cmdline
 from task_resources import setting
 
 LABEL = 'io.codex-task.gemini-app-bridge'
-INSTALL_HINT = 'hint: run `codex-task gemini-app install`, authorize the bridge in Accessibility, then run `codex-task gemini-app check`'
+INSTALL_HINT = 'hint: run `codex-task gemini-app install`, authorize /bin/sh in Accessibility, then run `codex-task gemini-app check`'
 MAX_LINE = 16 * 1024 * 1024
 
 
@@ -182,6 +183,60 @@ def timeout(research=False):
                    5400 if research else 1800, 1, 86400)
 
 
+def launch_agent_plist():
+    return Path.home() / 'Library/LaunchAgents' / f'{LABEL}.plist'
+
+
+def plist_program(plist):
+    try:
+        with plist.open('rb') as stream:
+            config = plistlib.load(stream)
+    except (OSError, ValueError, ExpatError):
+        return None
+    args = config.get('ProgramArguments') if isinstance(config, dict) else None
+    if isinstance(args, list) and args and isinstance(args[0], str):
+        return args[0]
+    return None
+
+
+def bridge_arguments(binary, path):
+    # A trapped signal interrupts the initial wait. Wait again in the trap
+    # with signals ignored so the shell stays the parent until the child exits.
+    script = f"""child= stopping=
+stop() {{
+    if [ -z "$child" ]; then
+        stopping=1
+        return
+    fi
+    trap '' TERM INT
+    kill -TERM "$child" 2>/dev/null
+    wait "$child"
+    exit 0
+}}
+trap stop TERM INT
+{shlex.quote(str(binary))} {shlex.quote(str(path))} & child=$!
+if [ -n "$stopping" ]; then stop; fi
+wait "$child" || exit "$?"; :"""
+    return ['/bin/sh', '-c', script]
+
+
+def parent_is_sh(pid, path):
+    if path is None:
+        return None
+    if path == '/bin/sh':
+        return True
+    # macOS /bin/sh can exec a system shell in place, retaining /bin/sh as argv[0].
+    if path not in ('/bin/bash', '/bin/dash', '/bin/zsh'):
+        return False
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        argv = process_cmdline(pid)
+        return argv[0] == b'/bin/sh' if argv else None
+    except OSError:
+        return None
+
+
 def install(runs, print_only):
     path = socket_path(runs)
     if len(os.fsencode(path)) >= 104:
@@ -189,13 +244,13 @@ def install(runs, print_only):
     state = runs.parent
     binary = state / 'gemini-app-bridge'
     source = Path(__file__).with_name('gemini_app_bridge.swift')
-    plist = Path.home() / 'Library/LaunchAgents' / f'{LABEL}.plist'
+    plist = launch_agent_plist()
     domain = f'gui/{os.getuid()}'
     target = f'{domain}/{LABEL}'
     compile_ = ['/usr/bin/swiftc', '-O', str(source), '-o', str(binary)]
     bootstrap = ['/bin/launchctl', 'bootstrap', domain, str(plist)]
     contents = plistlib.dumps(dict(Label=LABEL, LimitLoadToSessionType='Aqua',
-                                   ProgramArguments=[str(binary), str(path)], RunAtLoad=True,
+                                   ProgramArguments=bridge_arguments(binary, path), RunAtLoad=True,
                                    KeepAlive={'SuccessfulExit': False}, Umask=0o077,
                                    StandardErrorPath=str(state / 'gemini-app-bridge.log'))).decode()
     if print_only:
@@ -210,6 +265,7 @@ def install(runs, print_only):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with app_lock(path):
         plist.parent.mkdir(parents=True, exist_ok=True)
+        previous_program = plist_program(plist)
         staged = binary.with_name(f'.{binary.name}-{uuid.uuid4().hex}')
         try:
             subprocess.run([*compile_[:-1], str(staged)], check=True)
@@ -222,7 +278,9 @@ def install(runs, print_only):
             raise EngineError('INSTALL_FAILED', f'{error}; hint: install from a logged-in macOS desktop session', 3) from error
         finally:
             staged.unlink(missing_ok=True)
-    print(f'Grant Accessibility access to {binary}, hide Gemini with Cmd-H, then run `codex-task gemini-app check`.')
+    if previous_program and Path(previous_program).name == binary.name:
+        print('Updated the existing LaunchAgent to start the bridge through /bin/sh.')
+    print('Grant Accessibility access to /bin/sh, hide Gemini with Cmd-H, then run `codex-task gemini-app check`.')
 
 
 def admin(args, runs):
@@ -232,7 +290,14 @@ def admin(args, runs):
     try:
         reply = request(path, args.bridge_action, timeout=12)
     except BridgeError as error:
-        raise EngineError(error.code, str(error).split(': ', 1)[1], 3) from error
+        message = str(error).split(': ', 1)[1]
+        if args.bridge_action != 'check':
+            raise EngineError(error.code, message, 3) from error
+        reply = dict(bridge=False, accessibility=None, ready=False, code=error.code, message=message)
+    if args.bridge_action == 'check':
+        reply.setdefault('parent_path', None)
+        reply['parent_is_sh'] = parent_is_sh(reply.pop('parent_pid', None), reply['parent_path'])
+        reply['plist_program'] = plist_program(launch_agent_plist())
     print(json.dumps(reply, ensure_ascii=False, indent=2))
     if args.bridge_action == 'check' and not reply.get('ready'):
         raise EngineError(reply.get('code', 'APP_UNAVAILABLE'), reply.get('message', INSTALL_HINT), 3)
