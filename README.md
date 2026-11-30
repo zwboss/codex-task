@@ -66,6 +66,35 @@ codex-task sweep --apply             # 归档已结束的审查、已关闭的�
 
 其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，各引擎的能力差别、Gemini 和 Claude 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
 
+## 用 Gemini 后台改代码
+
+`agy-task` 和 `gemini-app-task` 可以改代码，各自保存运行记录。只读咨询使用 `agy-ask` 或 `codex-task --engine gemini`。
+
+- `agy-task` 需要已登录的 Antigravity CLI。它在指定项目里启用 Antigravity 的终端沙箱，使用其原生工具读文件、改代码和运行允许的测试。需要交互审批的工具可能被 Antigravity 拒绝，可在报告里查看。
+- `gemini-app-task` 需要 macOS 桌面会话、已登录的 Gemini App 和辅助功能权限。它把 `--file` 指定的 UTF-8 文件交给隐藏的 Gemini App，核对补丁范围后写回项目。`--file` 可重复，现有文件内容合计最多 24 KB。
+
+```bash
+ln -s ~/.local/share/codex-task/agy-task ~/.local/bin/agy-task
+ln -s ~/.local/share/codex-task/gemini-app-task ~/.local/bin/gemini-app-task
+# 仅 gemini-app-task 需要下面的 macOS 辅助程序
+swiftc -O ~/.local/share/codex-task/gemini_app_ask.swift -o ~/.local/bin/gemini-app-ask
+gemini-app-ask --check-access
+```
+
+若权限检查未通过，在 macOS「系统设置 → 隐私与安全性 → 辅助功能」授权运行命令的应用。Gemini 窗口可见时，先用 `⌘H` 隐藏。
+
+```bash
+run=$(agy-task start ~/code/myrepo --prompt '修复登录失败并运行相关测试')
+agy-task wait "$run"
+agy-task report "$run"
+
+run=$(gemini-app-task start ~/code/myrepo --file src/login.py --prompt-file task.md)
+gemini-app-task wait "$run"
+gemini-app-task report "$run"
+```
+
+`start` 返回运行 ID。用对应命令的 `status`、`wait`、`report` 和 `list` 查询，运行记录位于 `~/.local/state/agy-task` 和 `~/.local/state/gemini-app-task`。
+
 ## 可选：策略文件
 
 不放策略文件时，除上面几条基本规则外什么都不限制。需要团队规矩时，写 `~/.config/codex-task/policy.json`（或用 `CODEX_TASK_POLICY` 指定路径），每项都可省略：
