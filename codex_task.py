@@ -67,7 +67,7 @@ def admit(run, meta):
                 continue
             if not m.get('cwd') or m.get('readonly'):
                 continue
-            other_key = m.get('repo_key') or repo_root(m['cwd']) or os.path.realpath(m['cwd'])
+            other_key = m.get('repo_key') or repo_root(m['cwd'], m) or os.path.realpath(m['cwd'])
             if other_key != key:
                 continue
             if worker_gone(m):
@@ -97,7 +97,7 @@ def finish_snapshot(run, meta):
     if 'ignored_snapshot' in after:
         meta['ignored_snapshot']['after'] = after['ignored_snapshot']
     if meta['git']:
-        after['new_commits'] = new_commits(meta['repo_key'], before, after)
+        after['new_commits'] = new_commits(meta['repo_key'], before, after, meta)
     save(run / 'after.json', after)
 
 
@@ -207,7 +207,7 @@ def attest_command(a):
     common = None
     if meta.get('git'):
         common = os.fsdecode(git_bytes(meta['repo_key'], 'rev-parse', '--path-format=absolute',
-                                       '--git-common-dir', check=False)).strip() or None
+                                       '--git-common-dir', check=False, meta=meta, no_optional_locks=False)).strip() or None
     files = {k: v.get('sha256') for k, v in (after or {}).get('files', {}).items()}
     tainted = None
     if before is not None and after is not None:
@@ -349,14 +349,21 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     import uuid
     from datetime import datetime
     from task_resources import launch_worker, ServiceState
-    from task_audit import repo_root
-    from task_engines import root as engine_root
+    from task_audit import GitError, repo_root, trusted_git
+    from task_engines import EngineError, root as engine_root
+
+    git_meta = dict(engine=engine, writable_roots=list(writable))
+    try:
+        git_meta['audit_git'] = trusted_git(cwd, git_meta)
+        root = repo_root(cwd, git_meta)
+    except GitError as error:
+        raise EngineError('GIT_ERROR', str(error), 3) from error
 
     run = engine_root(RUNS, engine) / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     run.mkdir(parents=True, mode=0o700)
     (run / 'prompt.md').write_bytes(prompt.encode('utf-8'))
-    root = repo_root(cwd)
-    meta = dict(run=str(run), cwd=cwd, model=model, effort=effort, resumed_from=resume, forked_from=fork,
+    meta = dict(run=str(run), cwd=cwd, audit_git=git_meta['audit_git'], model=model, effort=effort,
+                resumed_from=resume, forked_from=fork,
                 parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
@@ -699,8 +706,9 @@ def report(a):
         tracked = [p for p in changed if after['files'].get(p, {}).get('status', '??') != '??']
         if meta.get('git') and tracked and Path(meta['cwd']).is_dir():
             print('\n== current diff stat (tracked files above)')
-            print(os.fsdecode(git_bytes(meta.get('repo_key') or meta['cwd'], 'diff', '--no-ext-diff', '--no-textconv', '--stat',
-                                        '--', *tracked, check=False, timeout=None)))
+            options = ('--no-ext-diff', '--no-textconv') if meta.get('engine') == 'gemini-app' else ()
+            print(os.fsdecode(git_bytes(meta.get('repo_key') or meta['cwd'], 'diff', *options, '--stat',
+                                        '--', *tracked, check=False, timeout=None, meta=meta)))
     print('\nlog:', run / 'codex.log')
 
 

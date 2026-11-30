@@ -66,35 +66,34 @@ def preamble():
 
 # ------------------------------------------------------------------ snapshots
 
-def _git(cwd, *args):
-    from task_audit import git_command, git_environment
-    return subprocess.run(git_command(cwd, *args), env=git_environment(), capture_output=True, text=True,
+def _git(cwd, *args, meta=None):
+    from task_audit import git_command
+    return subprocess.run(git_command(cwd, *args, meta=meta), capture_output=True, text=True,
                           stdin=subprocess.DEVNULL)
 
 
-def snapshot(src):
+def snapshot(src, meta=None):
     """Copy what the agent may read: (temp root, working directory inside it, info). Never falls back to `src`."""
     base = os.environ.get('CODEX_TASK_SNAPSHOT_DIR') or None
     dest = Path(tempfile.mkdtemp(prefix=SNAP_PREFIX, dir=base))
     try:
-        top = _git(src, 'rev-parse', '--show-toplevel')
-        if top.returncode == 0:
-            root = top.stdout.strip()
-            if _git(root, 'rev-parse', '--verify', '-q', 'HEAD').returncode != 0:
+        from task_audit import git_command, repo_root
+        root = repo_root(src, meta)
+        if root is not None:
+            if _git(root, 'rev-parse', '--verify', '-q', 'HEAD', meta=meta).returncode != 0:
                 raise ConfinementUnavailable(f'{root} has no commit yet: commit once, or ask about a copy of it')
-            stash = _git(root, 'stash', 'create')
+            stash = _git(root, 'stash', 'create', meta=meta)
             if stash.returncode != 0:
                 raise ConfinementUnavailable(f'git stash create failed in {root}: {stash.stderr.strip()[-300:]}')
             rev = stash.stdout.strip() or 'HEAD'
-            from task_audit import git_command, git_environment
-            archive = subprocess.Popen(git_command(root, 'archive', rev), env=git_environment(), stdout=subprocess.PIPE,
+            archive = subprocess.Popen(git_command(root, 'archive', rev, meta=meta, no_optional_locks=False), stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
             untar = subprocess.run(['tar', '-x', '-C', str(dest)], stdin=archive.stdout, capture_output=True)
             archive.stdout.close()
             err = archive.stderr.read().decode(errors='replace')
             if archive.wait() != 0 or untar.returncode != 0:
                 raise ConfinementUnavailable(f'git archive of {root} failed: {(err or untar.stderr.decode())[-300:]}')
-            untracked = _git(root, 'ls-files', '--others', '--exclude-standard', '-z').stdout.count('\0')
+            untracked = _git(root, 'ls-files', '--others', '--exclude-standard', '-z', meta=meta).stdout.count('\0')
             info = dict(kind='git-archive', rev=rev, untracked_excluded=untracked)
             rel = os.path.relpath(os.path.realpath(src), os.path.realpath(root))
         else:
@@ -218,7 +217,7 @@ class Driver:
     # -- turns
     def start_turn(self, message, retry=False):
         m = self.meta
-        root, workdir, info = snapshot(m['cwd'])
+        root, workdir, info = snapshot(m['cwd'], m)
         self.snap = (root, workdir)
         self.turn += 1
         n = self.turn

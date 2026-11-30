@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import gemini_app_bridge
 from task_engines import choose
-from task_gemini_app_tools import Tools, parse_action, readonly_command
+from task_gemini_app_tools import Tools, apply_patch, parse_action, readonly_command
 from task_io import process_state
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,9 +96,9 @@ class GeminiAppTests(unittest.TestCase):
         path.write_text(text)
         return path
 
-    def start(self, name, prompt, *flags, check=True, engine='gemini-app', new=True):
+    def start(self, name, prompt, *flags, check=True, engine='gemini-app', new=True, cwd=None):
         reply = self.cli('start', '--engine', engine, '--task', name, *(['--new'] if new else []),
-                         '--cwd', self.work, '--prompt-file', self.prompt(prompt), *flags, check=check)
+                         '--cwd', cwd or self.work, '--prompt-file', self.prompt(prompt), *flags, check=check)
         return Path(json.loads(reply.stdout.splitlines()[0])['run']) if check else reply
 
     def start_async(self, name, prompt, *flags):
@@ -221,6 +221,48 @@ class GeminiAppTests(unittest.TestCase):
         patch_event = next(row['params'] for row in self.lines(run / 'events.jsonl')
                            if row['params'].get('name') == 'patch')
         self.assertEqual(patch_event['paths'], [str(self.work / name) for name in ('renamed.txt', 'source.txt')])
+
+    def test_patch_from_subdirectory_uses_relative_paths_and_checks_every_target(self):
+        cwd = self.work / 'sub folder'
+        cwd.mkdir()
+        local = cwd / 'source.txt'
+        local.write_text('local\n')
+        run = self.start('subdir-patch', 'SUBDIR_PATCH', cwd=cwd)
+        self.finish(run)
+        invalid, read, valid = [row['result'] for row in self.lines(run / 'raw/tools.jsonl')]
+        self.assertNotEqual(invalid['exit_code'], 0)
+        self.assertIn('within --cwd', invalid['output'])
+        self.assertEqual(read['output'], 'local\n')
+        self.assertEqual(valid['paths'], [str(local)])
+        self.assertEqual(local.read_text(), 'updated\n')
+        self.assertEqual((self.work / 'source.txt').read_text(), 'first\nsecond\n')
+        sent = next(row['text'] for row in self.lines(self.socket.with_suffix('.log'))
+                    if row.get('text', '').startswith('Local tool result.'))
+        self.assertIn('within --cwd', sent)
+
+    def test_live_and_final_git_queries_ignore_workspace_path(self):
+        git = self.work / 'git'
+        git.write_text('#!/bin/sh\nexit 95\n')
+        git.chmod(0o755)
+        self.env['PATH'] = str(self.work) + os.pathsep + self.env['PATH']
+        run = self.start('trusted-git', 'GATE git audit')
+        self.assertTrue(Path(self.read(run / 'meta.json')['audit_git']).is_absolute())
+        (self.work / 'source.txt').write_text('changed while running\n')
+        progress = json.loads(self.cli('progress', run).stdout)
+        self.assertIn('source.txt', progress['workspace_changes'])
+        self.assertIn('Live comparison', self.cli('audit', run).stdout)
+        self.socket.with_suffix('.release').touch()
+        self.finish(run)
+        self.assertIn('source.txt |', self.cli('report', run, '--full').stdout)
+
+    def test_repository_discovery_failure_refuses_start(self):
+        broken = self.base / 'broken'
+        broken.mkdir()
+        (broken / '.git').write_text('gitdir: missing\n')
+        result = self.start('bad-git', 'fixture', cwd=broken, check=False)
+        self.assertEqual(result.returncode, 3, (result.stdout, result.stderr))
+        self.assertIn('GIT_ERROR', result.stderr)
+        self.assertIn('Git repository detection failed', result.stderr)
 
     def test_submission_controls_launch_receipt_and_keeps_incremental_transcript(self):
         failed = self.start('pre-submit-failure', 'PRE_SUBMIT_FAIL', check=False)
@@ -383,6 +425,14 @@ class GeminiAppTests(unittest.TestCase):
         self.assertFalse(any(row['method'] == 'task/notice' and row['params'].get('kind') == 'stop'
                              for row in self.lines(run / 'events.jsonl')))
 
+    def test_stop_immediately_after_submission_reports_unconfirmed_without_end_signal(self):
+        run = self.start('submitted-only', 'SUBMITTED_ONLY fixture')
+        self.cli('stop', run)
+        self.finish(run, 1)
+        receipt = json.loads(self.cli('wait', run, '--timeout', 0).stdout)
+        self.assertEqual(receipt['app_stop']['status'], 'unconfirmed')
+        self.assertIn('STOP_UNCONFIRMED', receipt['reason'])
+
     def test_waiting_replacement_and_stop(self):
         owner = self.start('owner', 'GATE owns App', '--readonly')
         waiting = self.start_async('waiting', 'discard original', '--readonly')
@@ -473,6 +523,27 @@ class GeminiAppTests(unittest.TestCase):
         reopened = self.start('same-name', 'reopened', new=False)
         self.assertIn('reopened', self.finish(reopened))
 
+    def test_sweep_preview_leaves_dead_worker_process_and_records_alone(self):
+        from task_watch import worker_gone
+
+        run = self.start('sweep-preview', 'LOCAL_SLOW')
+        pids = self.work / 'pids'
+        self.until(lambda: pids.exists() and pids.read_text().strip())
+        group = int(pids.read_text().split()[0])
+        meta = self.read(run / 'meta.json')
+        os.kill(meta['pid'], signal.SIGKILL)
+        self.until(lambda: worker_gone(meta))
+        before = {name: (run / name).read_bytes() for name in ('meta.json', 'events.jsonl', 'local_process.json')}
+        listing = self.cli('sweep', '--engine', 'gemini-app').stdout
+        self.assertIn('would remove', listing)
+        self.assertEqual(before, {name: (run / name).read_bytes() for name in before})
+        self.assertFalse((run / 'exit_code').exists())
+        self.assertFalse((run / 'result.md').exists())
+        self.assertNotIn(process_state(group)[0], (b'Z', b'X'))
+        self.cli('sweep', '--engine', 'gemini-app', '--apply')
+        self.assertIn('worker disappeared', self.finish(run, 1))
+        self.assertFalse((run / 'tmp').exists())
+
     def test_conflicts_with_codex_writer_and_policy_configuration(self):
         self.policy.write_text(json.dumps({'max_concurrent': 1, 'deny_read': [str(self.base / 'private')]}))
         codex = self.start('holding', 'slow', engine='codex')
@@ -519,7 +590,7 @@ class DesktopToolTests(unittest.TestCase):
                         (library / 'fixture').write_text('already present')
                     state = home / 'state'
                     env = dict(os.environ, HOME=str(home), CODEX_TASK_RUNS=str(state / 'runs'),
-                               CODEX_TASK_GEMINI_APP_SOCKET=str(state / 'app.sock'))
+                               CODEX_TASK_GEMINI_APP_SOCKET=str(state / 'app.sock'), PYTHONDONTWRITEBYTECODE='1')
                     env.pop('CODEX_TASK_WORKER', None)
 
                     def tree():
@@ -542,18 +613,22 @@ class DesktopToolTests(unittest.TestCase):
         marked = '{"protocol":"codex-task","action":"finish","answer":"yes"}'
         self.assertEqual(parse_action(marked), dict(action='finish', answer='yes'))
         self.assertEqual(parse_action('action\n' + marked), dict(action='finish', answer='yes'))
+        self.assertEqual(parse_action('Explanation.\naction\n' + marked), dict(action='finish', answer='yes'))
         self.assertEqual(parse_action('Examples\n```python\nprint(1)\n```\n```json\n' + valid
-                                      + '\n```\n~~~action\n' + valid + '\n~~~~'), dict(action='finish', answer='yes'))
+                                      + '\n```\n~~~action\n' + marked + '\n~~~~'), dict(action='finish', answer='yes'))
+        self.assertEqual(parse_action('```action\n' + marked.replace('yes', 'earlier') + '\n```\n'
+                                      '```action\n' + marked + '\n```'), dict(action='finish', answer='yes'))
         for invalid in (valid, 'json\n' + valid, '```json\n' + valid + '\n```',
-                        '```action\n' + valid + '\n```\ntrailing prose',
-                        '```action\n' + valid + '\n```\n```action\n' + valid + '\n```',
-                        '````python\n```\n```action\n' + valid + '\n```', '    ```action\n' + valid + '\n```',
-                        '```action\n{"action":"write","action":"finish","answer":"yes"}\n```',
+                        '```action\n' + valid + '\n```', 'Explanation ' + marked,
+                        '```action\n' + marked + '\n```\ntrailing prose',
+                        '```action\n' + marked + '\n```\n```action\n' + valid + '\n```',
+                        '````python\n```\n```action\n' + marked + '\n```', '    ```action\n' + marked + '\n```',
+                        '```action\n{"protocol":"codex-task","action":"write","action":"finish","answer":"yes"}\n```',
                         '{"protocol":"other","protocol":"codex-task","action":"finish","answer":"yes"}'):
             self.assertIsNone(parse_action(invalid), invalid)
 
     def test_protocol_and_readonly_segments(self):
-        self.assertIsNone(parse_action('```action\n{"action":"read","path":"source","start":true}\n```'))
+        self.assertIsNone(parse_action('```action\n{"protocol":"codex-task","action":"read","path":"source","start":true}\n```'))
         self.assertIsNone(parse_action('{"protocol":"codex-task","action":"search","path":".","query":"a","mode":"other"}'))
         self.assertTrue(readonly_command('git status && cat source.txt | head'))
         for line in ('head > file', 'cat $(touch file)', 'ls | touch x', 'rg --pre=touch text',
@@ -588,6 +663,42 @@ class DesktopToolTests(unittest.TestCase):
                     self.assertIn('Git metadata is protected', result['output'])
             self.assertEqual((work / '.git').read_text(), info)
             self.assertFalse((gitdir / 'fixture').exists())
+
+    def test_patch_reports_skips_and_empty_apply(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            root = Path(directory).resolve()
+            action = dict(patch='fixture', root=str(root), git=['/usr/bin/git'], git_paths=[],
+                          evidence=str(root / 'paths.json'))
+            cases = (
+                (b'', b'', 'no applicable targets', 1),
+                (b'0\t0\tfixture.txt\0', b"Skipped patch 'fixture.txt'.", 'Skipped patch', 3),
+                (b'0\t0\tfixture.txt\0', b'', 'did not modify any file', 4),
+            )
+            for targets, diagnostics, error, count in cases:
+                def git(argv, **kwargs):
+                    stdout = targets if '--numstat' in argv else b''
+                    stderr = diagnostics if '--check' in argv else b''
+                    return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+
+                with patch('task_gemini_app_tools.Path.cwd', return_value=root), \
+                        patch('task_gemini_app_tools.subprocess.run', side_effect=git) as run:
+                    with self.assertRaisesRegex(ValueError, error):
+                        apply_patch(action)
+                    self.assertEqual(run.call_count, count)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/swiftc').is_file(), 'requires macOS Swift')
+    def test_swift_stop_phase_and_markdown_blocks(self):
+        with tempfile.TemporaryDirectory(prefix='gemini-app-swift-test-', dir='/tmp') as directory:
+            temp = Path(directory)
+            source, binary = temp / 'main.swift', temp / 'test-bridge'
+            source.write_text((ROOT / 'gemini_app_bridge.swift').read_text()
+                              + '\n' + (ROOT / 'tests/gemini_app_bridge_test.swift').read_text())
+            command = ['/usr/bin/swiftc', '-warnings-as-errors', '-D', 'GEMINI_APP_BRIDGE_TEST',
+                       '-module-cache-path', str(temp / 'module-cache'), str(source), '-o', str(binary)]
+            build = subprocess.run(command, text=True, capture_output=True, timeout=30)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            result = subprocess.run([binary], text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
     @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').is_file(), 'requires macOS sandbox-exec')
     def test_real_sandbox_bounds_writes_denies_network_and_private_reads(self):

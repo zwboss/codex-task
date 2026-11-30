@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
+import subprocess
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -11,23 +13,88 @@ from task_io import load
 from task_shell import SENSITIVE, analyze, location, strongest
 
 
-def git_command(cwd, *args):
-    return ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-            '-C', cwd, *args]
+SYSTEM_GIT = '/usr/bin/git'
 
 
-def git_environment():
-    return dict(os.environ, GIT_CONFIG_NOSYSTEM='1')
+def executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def git_bytes(cwd, *args, data=None, check=True, timeout=300):
-    import subprocess
-    return subprocess.run(git_command(cwd, *args), input=data, env=git_environment(),
+STARTUP_GIT = None
+if not executable(SYSTEM_GIT) and (candidate := shutil.which('git')):
+    STARTUP_GIT = str(Path(candidate).absolute())
+
+
+class GitError(ValueError):
+    pass
+
+
+def git_markers(cwd):
+    path = Path(cwd).resolve()
+    for root in (path, *path.parents):
+        try:
+            (root / '.git').lstat()
+        except FileNotFoundError:
+            continue
+        yield root
+
+
+def trusted_git(cwd, meta=None):
+    if executable(SYSTEM_GIT):
+        return SYSTEM_GIT
+    meta = meta or {}
+    recorded = meta.get('audit_git')
+    candidate = recorded or STARTUP_GIT
+    if not candidate or (recorded and not Path(recorded).is_absolute()):
+        raise GitError('cannot find a trusted Git executable')
+    path = Path(candidate).absolute()
+    resolved = path.resolve()
+    work_roots = (cwd, meta.get('repo_key') or cwd, *meta.get('writable_roots', ()))
+    roots = {root for work in work_roots for root in (Path(work).resolve(), *git_markers(work))}
+    if any(p.is_relative_to(root) for p in (path, resolved) for root in roots):
+        raise GitError('Git executable is inside a workspace or writable root')
+    if not executable(resolved):
+        raise GitError('trusted Git executable is unavailable')
+    return str(resolved)
+
+
+def git_command(cwd, *args, meta=None, no_optional_locks=True):
+    flags = ['--no-optional-locks'] if no_optional_locks else []
+    if meta and meta.get('engine') == 'gemini-app':
+        flags += ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
+    return [trusted_git(cwd, meta), *flags, '-C', cwd, *args]
+
+
+def git_environment(meta=None):
+    return dict(os.environ, GIT_CONFIG_NOSYSTEM='1') if meta and meta.get('engine') == 'gemini-app' else None
+
+
+def git_bytes(cwd, *args, data=None, check=True, timeout=300, meta=None, no_optional_locks=True):
+    command = git_command(cwd, *args, meta=meta, no_optional_locks=no_optional_locks)
+    return subprocess.run(command, input=data, env=git_environment(meta),
                           capture_output=True, timeout=timeout, check=check).stdout
 
 
-def repo_root(cwd):
-    root = git_bytes(cwd, 'rev-parse', '--show-toplevel', check=False).rstrip(b'\n')
+def git_probe(cwd, *args, meta=None):
+    command = git_command(cwd, 'rev-parse', *args, meta=meta)
+    env = dict(git_environment(meta) or os.environ, LC_ALL='C')
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GitError(f'Git repository detection failed in {cwd}: {error}') from error
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.rstrip(b'\n')
+    absent = (b'fatal: not a git repository (or any of the parent directories): .git',
+              b'fatal: not a git repository (or any parent up to mount point ')
+    if (result.returncode == 128 and result.stderr.startswith(absent)
+            and 'GIT_DIR' not in env and next(git_markers(cwd), None) is None):
+        return None
+    reason = os.fsdecode(result.stderr).strip() or f'exit {result.returncode}, empty repository information'
+    raise GitError(f'Git repository detection failed in {cwd}: {reason}')
+
+
+def repo_root(cwd, meta=None):
+    root = git_probe(cwd, '--show-toplevel', meta=meta)
     return os.path.realpath(os.fsdecode(root)) if root else None
 
 
@@ -49,8 +116,8 @@ def file_state(path, status):
     return state
 
 
-def head_log(root, timeout=300):
-    path = os.fsdecode(git_bytes(root, 'rev-parse', '--git-path', 'logs/HEAD', timeout=timeout)).rstrip('\n')
+def head_log(root, timeout=300, meta=None):
+    path = os.fsdecode(git_bytes(root, 'rev-parse', '--git-path', 'logs/HEAD', timeout=timeout, meta=meta)).rstrip('\n')
     return Path(root) / path
 
 
@@ -59,7 +126,7 @@ IGNORED_SECONDS = float(os.environ.get('CODEX_TASK_IGNORED_SECONDS') or 15)
 IGNORED_ENTRIES = 1_000_000
 
 
-def ignored_snapshot(root, runs, files):
+def ignored_snapshot(root, runs, files, meta=None):
     """Publish ignored metadata only if enumeration and all stats complete."""
     import select
     import subprocess
@@ -70,9 +137,9 @@ def ignored_snapshot(root, runs, files):
     count = 0
     states = {}
     reason = None
-    cmd = git_command(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
+    cmd = git_command(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z', meta=meta)
     try:
-        with subprocess.Popen(cmd, env=git_environment(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        with subprocess.Popen(cmd, env=git_environment(meta), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 tail = b''
                 while True:
@@ -129,7 +196,7 @@ def snapshot(meta, runs, *, timeout=300):
                 path = base / name
                 files[str(path.relative_to(root))] = file_state(path, '??')
         return dict(files=files, head='')
-    git = partial(git_bytes, root, timeout=timeout)
+    git = partial(git_bytes, root, timeout=timeout, meta=meta)
     entries = git('status', '--porcelain=v1', '--no-renames', '-z', '-uall')
     for entry in entries.split(b'\0'):
         if entry:
@@ -143,11 +210,11 @@ def snapshot(meta, runs, *, timeout=300):
                     files[os.fsdecode(name)].setdefault('index', []).append(stage.decode())
     extra = {}
     if meta.get('readonly'):
-        extra['ignored_snapshot'] = ignored_snapshot(root, runs, files)
+        extra['ignored_snapshot'] = ignored_snapshot(root, runs, files, meta=meta)
     refs = dict(line.split(' ', 1) for line in os.fsdecode(git(
         'for-each-ref', '--format=%(refname) %(objectname)')).splitlines())
     try:
-        log_stat = head_log(root, timeout=timeout).stat()
+        log_stat = head_log(root, timeout=timeout, meta=meta).stat()
         cursor = [log_stat.st_ino, log_stat.st_size]
     except FileNotFoundError:
         cursor = None
@@ -167,7 +234,7 @@ def changed_paths(before, after):
     return sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
 
 
-def new_commits(root, before, after):
+def new_commits(root, before, after, meta=None):
     old = set(before.get('ref_tips', [])) | {before.get('head', '')}
     new = set(after.get('ref_tips', [])) | {after.get('head', '')}
     added = new - old - {''}
@@ -175,12 +242,12 @@ def new_commits(root, before, after):
     if added:
         revisions = sorted(added) + ['^' + tip for tip in sorted(old - {''})]
         commits = git_bytes(root, 'rev-list', '--stdin',
-                            data=('\n'.join(revisions) + '\n').encode()).decode().splitlines()
+                            data=('\n'.join(revisions) + '\n').encode(), meta=meta).decode().splitlines()
     # Include locally created commits even when a later reset made them unreachable.
     start, end = before.get('head_reflog'), after.get('head_reflog')
     if end and (not start or start[0] == end[0]):
         offset = start[1] if start else 0
-        with head_log(root).open('rb') as stream:
+        with head_log(root, meta=meta).open('rb') as stream:
             stream.seek(offset)
             for line in stream.read(max(0, end[1] - offset)).splitlines():
                 prefix, _, action = line.partition(b'\t')

@@ -327,16 +327,9 @@ class RunnerTests(Harness):
         self.assertEqual(approval('item/tool/requestUserInput', dict(questions=questions)),
                          dict(answers=dict(q=dict(answers=['Proceed']))))
 
-    def test_readonly_start_survives_stalled_ignored_git(self):
-        import shlex
-
-        # Only the ignored enumeration hangs. All required Git evidence is real.
-        git = self.base / 'git'
-        git.write_text('#!/bin/sh\ncase " $* " in *" --ignored "*) exec sleep 30;; esac\n'
-                       f'exec {shlex.quote(shutil.which("git"))} "$@"\n')
-        git.chmod(0o755)
-        self.env['PATH'] = str(self.base) + os.pathsep + self.env['PATH']
-        self.env['CODEX_TASK_IGNORED_SECONDS'] = '0.5'
+    def test_readonly_start_survives_exhausted_ignored_git_budget(self):
+        # Exhaust only the optional ignored-file scan's budget. Required evidence uses real Git.
+        self.env['CODEX_TASK_IGNORED_SECONDS'] = '0'
         prompt = self.base / 'prompt'
         prompt.write_text('instant readonly')
         proc = subprocess.run([*CLI, *with_task(['start', '--readonly', '--cwd', self.work,

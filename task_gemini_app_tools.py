@@ -51,6 +51,7 @@ Use one of these forms:
 {"protocol":"codex-task","action":"patch","patch":"git unified diff with a/ and b/ paths"}
 {"protocol":"codex-task","action":"finish","answer":"final answer for the user, with results and any limitations"}
 Read ranges are optional and inclusive. Paths are relative to the working directory unless absolute.
+All paths in a patch are relative to the working directory, including in a Git repository subdirectory.
 The finish action must contain the full user-facing answer.
 """
 
@@ -69,7 +70,7 @@ def action_payload(text):
     while lines and not lines[-1].strip():
         lines.pop()
     opener = None
-    actions = []
+    last = None
     for index, line in enumerate(lines):
         fence = FENCE.match(line)
         if not fence:
@@ -80,20 +81,24 @@ def action_payload(text):
                 continue
             opener = (index, chars, info.strip().lower())
         elif not info.strip() and chars[0] == opener[1][0] and len(chars) >= len(opener[1]):
-            if opener[2] == 'action':
-                actions.append((index, '\n'.join(lines[opener[0] + 1:index])))
+            last = (opener[0], index, opener[2])
             opener = None
-    if opener is not None or len(actions) > 1:
-        return None, False
-    if actions:
-        end, body = actions[0]
-        return (body, True) if end == len(lines) - 1 else (None, False)
-    # Some AX renderers prepend the code language and omit the fences.
-    return re.sub(r'^(?:action|json)\r?\n', '', text.strip(), count=1, flags=re.I), False
+    if opener is not None:
+        return None
+    if last and last[1] == len(lines) - 1:
+        start, end, language = last
+        return '\n'.join(lines[start + 1:end]) if language in ('', 'action', 'json') else None
+    # A fence-stripped AX block can follow prose. Match a line-start object only in the
+    # unfenced suffix, and let JSON decoding require that it extends to the end.
+    after_fence = last[1] + 1 if last else 0
+    for start in range(len(lines) - 1, after_fence - 1, -1):
+        if re.match(r'^ {0,3}\{', lines[start]):
+            return '\n'.join(lines[start:])
+    return None
 
 
 def parse_action(text):
-    payload, fenced = action_payload(text)
+    payload = action_payload(text)
     if payload is None:
         return None
     try:
@@ -102,7 +107,7 @@ def parse_action(text):
         return None
     if not isinstance(action, dict) or not isinstance(action.get('action'), str) or action['action'] not in SCHEMA:
         return None
-    if action.pop('protocol', PROTOCOL_MARKER if fenced else None) != PROTOCOL_MARKER:
+    if action.pop('protocol', None) != PROTOCOL_MARKER:
         return None
     required, optional = SCHEMA[action['action']]
     fields = action.keys() - {'action'}
@@ -151,16 +156,19 @@ def readonly_command(command):
     return any(segments)
 
 
-def git_directories(roots):
-    from task_audit import git_bytes
+def git_directories(roots, meta):
+    from task_audit import GitError, git_probe
 
     paths = set()
     for path in roots:
         root = Path(path)
         paths.add(root / '.git')
-        output = git_bytes(root, 'rev-parse', '--path-format=absolute', '--absolute-git-dir',
-                           '--git-common-dir', check=False)
-        paths.update(Path(os.fsdecode(line)) for line in output.split(b'\n') if line and line.startswith(b'/'))
+        output = git_probe(root, '--path-format=absolute', '--absolute-git-dir', '--git-common-dir', meta=meta)
+        if output is not None:
+            dirs = [Path(os.fsdecode(line)) for line in output.split(b'\n')]
+            if not all(path.is_absolute() for path in dirs):
+                raise GitError(f'Git returned a non-absolute metadata path for {root}')
+            paths.update(dirs)
     return sorted(map(str, paths))
 
 
@@ -198,8 +206,13 @@ def sandbox_command(profile_text, argv):
 
 class Tools:
     def __init__(self, meta, temp, state, socket, *, output_limit, seconds, tick):
+        from task_audit import git_command, repo_root
+
         self.meta, self.temp, self.limit, self.seconds, self.tick = meta, temp, output_limit, seconds, tick
-        self.git_paths = git_directories([meta['cwd'], *meta['writable_roots']])
+        git_meta = dict(meta, engine='gemini-app')
+        self.git_paths = git_directories([meta['cwd'], *meta['writable_roots']], git_meta)
+        self.patch_root = meta.get('repo_key') or repo_root(meta['cwd'], git_meta) or meta['cwd']
+        self.patch_git = git_command(self.patch_root, meta=git_meta)
         self.profile = profile(meta, temp, state, socket, self.git_paths)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(BLOCKED_ENV)}
         self.env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), GIT_OPTIONAL_LOCKS='0',
@@ -290,9 +303,9 @@ class Tools:
         if name == 'patch':
             with tempfile.TemporaryDirectory(dir=self.temp) as scratch:
                 evidence = Path(scratch) / 'paths.json'
-                action['evidence'] = str(evidence)
+                action.update(evidence=str(evidence), git=self.patch_git, root=self.patch_root)
                 result = self.run([sys.executable, '-I', '-B', __file__], json.dumps(action).encode())
-                if result['exit_code'] == 0:
+                if evidence.is_file():
                     result['paths'] = json.loads(evidence.read_text())
                 return result
         return self.run([sys.executable, '-I', '-B', __file__], json.dumps(action).encode())
@@ -315,21 +328,43 @@ def reject_git_path(path, git_paths):
 
 def apply_patch(action):
     data = action['patch'].encode()
-    env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1')
-    git = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
-    root = subprocess.run([*git, 'rev-parse', '--show-toplevel'], env=env, capture_output=True)
-    root = Path(os.fsdecode(root.stdout.rstrip(b'\n'))) if root.returncode == 0 else Path.cwd()
-    apply = [*git, 'apply', '--whitespace=nowarn']
-    targets = set()
-    # Reverse numstat finds the old path of renames. Compare its state so a copy source stays out of the event.
-    for direction in ([], ['-R']):
-        stats = subprocess.run([*apply, *direction, '--numstat', '-z', '-'], env=env, input=data, stdout=subprocess.PIPE)
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', LC_ALL='C')
+    root, cwd = Path(action['root']).resolve(), Path.cwd()
+    prefix = cwd.relative_to(root)
+    apply = [*action['git'], 'apply', '--whitespace=nowarn']
+    if prefix != Path('.'):
+        apply += [f'--directory={prefix.as_posix()}']
+
+    # Gitlink-only changes have no working-tree file update without writing the index.
+    if re.search(rb'^(?:(?:new file|deleted file|old|new) mode 160000|index [0-9a-fA-F]+\.\.[0-9a-fA-F]+ 160000)\r?$',
+                 data, re.M):
+        raise ValueError('patch includes a submodule gitlink that Git would skip in the working tree')
+
+    def run_git(*options):
+        return subprocess.run([*apply, *options, '-'], env=env, input=data, capture_output=True)
+
+    def targets(*options):
+        stats = run_git(*options, '--numstat', '-z')
         if stats.returncode:
-            sys.exit(stats.returncode)
+            raise ValueError(os.fsdecode(stats.stderr).strip() or 'Git could not enumerate patch targets')
+        paths = set()
         for row in filter(None, stats.stdout.split(b'\0')):
-            path = root / os.fsdecode(row.split(b'\t', 2)[2])
+            relative = Path(os.fsdecode(row.split(b'\t', 2)[2]))
+            path = root / relative
             reject_git_path(path, action['git_paths'])
-            targets.add(path)
+            if relative.is_absolute() or '..' in relative.parts or not path.resolve().is_relative_to(cwd):
+                raise ValueError(f'patch target must stay within --cwd: {relative}')
+            paths.add(path)
+        return paths
+
+    expected = targets()
+    if not expected:
+        raise ValueError('patch has no applicable targets')
+    # Reverse numstat finds the old path of renames. Compare its state so a copy source stays out of the event.
+    candidates = expected | targets('-R')
+    check = run_git('--check', '--verbose')
+    if check.returncode or any(line.startswith(b'Skipped patch ') for line in check.stderr.splitlines()):
+        raise ValueError(os.fsdecode(check.stderr).strip() or 'Git would skip a patch target')
 
     def signature(path):
         try:
@@ -338,12 +373,16 @@ def apply_patch(action):
         except FileNotFoundError:
             return None
 
-    before = {path: signature(path) for path in targets}
-    result = subprocess.run([*apply, '-'], env=env, input=data)
+    before = {path: signature(path) for path in candidates}
+    result = run_git()
+    changed = {path for path in candidates if before[path] != signature(path)}
+    Path(action['evidence']).write_text(json.dumps(sorted(map(str, changed))))
     if result.returncode:
-        sys.exit(result.returncode)
-    paths = sorted(str(p) for p in targets if before[p] != signature(p))
-    Path(action['evidence']).write_text(json.dumps(paths))
+        raise ValueError(os.fsdecode(result.stderr).strip() or f'Git apply failed with exit {result.returncode}')
+    if not changed:
+        raise ValueError('patch did not modify any file')
+    if skipped := expected - changed:
+        raise ValueError('patch did not modify every target: ' + ', '.join(str(p.relative_to(cwd)) for p in sorted(skipped)))
 
 
 def local_action(action):

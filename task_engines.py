@@ -157,7 +157,7 @@ def view(obj):
         if p.get('status') == 'denied':
             return dict(method='task/notice', params=dict(base, kind='denied', message='denied: ' + p['name']), **stamp)
         paths = p.get('paths') or ([p['path']] if p.get('path') else [])
-        if p.get('status') == 'completed' and paths:
+        if paths and (p.get('status') == 'completed' or p['name'] == 'patch'):
             item = dict(type='fileChange', id=p.get('id'), status='completed', changes=[dict(path=path) for path in paths])
             return dict(method='item/completed', params=dict(base, turnId=turn, item=item), **stamp)
     if method == 'task/command':

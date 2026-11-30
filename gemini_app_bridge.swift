@@ -88,11 +88,38 @@ extension AXUIElement {
 
     var markdown: String {
         // Gemini exposes rendered attachments as U+FFFC in AXValue. AXDescription has the original Markdown.
-        let raw = label ?? ""
         let text = value
-        return ((text.isEmpty || text.contains("\u{FFFC}")) && !raw.isEmpty ? raw : text)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachment = text.contains("\u{FFFC}")
+        let code = isCode
+        let raw = text.isEmpty || attachment ? label ?? "" : ""
+        let language: String? = code || attachment ? attribute("AXCodeLanguage") : nil
+        return markdownFragment(raw.isEmpty ? text : raw, code: code, attachment: attachment, language: language)
     }
+
+    var isCode: Bool { role == "AXCode" || (attribute(kAXSubroleAttribute) as String?) == "AXCode" }
+}
+
+func markdownFragment(_ source: String, code: Bool, attachment: Bool = false, language: String? = nil) -> String {
+    let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    var body = source.trimmingCharacters(in: .newlines)
+    // An AX description may already include its original Markdown fences.
+    if body.range(of: #"(?m)^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$"#,
+                  options: .regularExpression) != nil { return body }
+    let first = body.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+    let header = first.trimmingCharacters(in: .whitespaces)
+    let hint = language?.trimmingCharacters(in: .whitespacesAndNewlines)
+    var info = hint.flatMap { $0.range(of: "^[A-Za-z0-9_+.#-]+$", options: .regularExpression) == nil ? nil : $0 }
+    if (code || attachment) && info == nil && ["action", "json"].contains(header.lowercased()) {
+        info = header
+    }
+    guard code || info != nil else { return trimmed }
+    if header == info, let newline = body.firstIndex(of: "\n") {
+        body = String(body[body.index(after: newline)...])
+    }
+    let runs = body.split(whereSeparator: { $0 != "`" })
+    let fence = String(repeating: "`", count: max(3, (runs.map(\.count).max() ?? 0) + 1))
+    return fence + (info ?? "") + "\n" + body + "\n" + fence
 }
 
 func uptime() -> TimeInterval {
@@ -227,8 +254,15 @@ struct UI {
     }
 
     static func text(_ row: AXUIElement) -> String {
-        row.descendants().filter { $0.role == kAXStaticTextRole }.map(\.markdown)
-            .filter { !$0.isEmpty }.joined(separator: "\n")
+        func fragments(_ node: AXUIElement, _ depth: Int) -> [String] {
+            guard depth >= 0, uptime() < axBudget.deadline else { return [] }
+            if node.role == kAXStaticTextRole || node.isCode {
+                let text = node.markdown
+                if !text.isEmpty { return [text] }
+            }
+            return node.children.flatMap { fragments($0, depth - 1) }
+        }
+        return fragments(row, 18).joined(separator: "\n")
     }
 
     var fingerprint: [String] {
@@ -266,6 +300,29 @@ struct Baseline {
         let text = UI.text(row)
         return text.isEmpty ? nil : text
     }
+
+    func failed(_ ui: UI) -> Bool {
+        ui.failures.count > failures.count || ui.failures.contains { !failures.contains($0) }
+    }
+}
+
+enum GenerationPhase {
+    case submitted, generating, ended
+
+    mutating func observe(stopVisible: Bool, endVisible: Bool) {
+        if endVisible { self = .ended }
+        else if stopVisible && self != .ended { self = .generating }
+    }
+
+    func stopReady(stopVisible: Bool) -> Bool { stopVisible || self == .ended }
+}
+
+struct Generation {
+    let baseline: Baseline
+    let awaitingPlan: Bool
+    let priorPlanControls: [AXUIElement]
+    var phase: GenerationPhase = .submitted
+    var stopDeadline: TimeInterval?
 }
 
 final class Connection {
@@ -343,6 +400,7 @@ final class Bridge {
     var fingerprint: [String]?
     var researchPrepared = false
     var lastStop: String?
+    var generation: Generation?
 
     func ui(_ app: NSRunningApplication, _ root: AXUIElement) throws -> UI {
         try axBudget.check()
@@ -423,7 +481,6 @@ final class Bridge {
 
     func open(_ key: String, _ request: [String: Any], _ app: NSRunningApplication, _ root: AXUIElement,
               _ client: Connection) throws -> [String: Any] {
-        lastStop = nil
         let resume = (request["resume"] as? Bool) == true
         var state = try waitFor(12, failure: BridgeFailure("APP_UNAVAILABLE", "Gemini App needs an accessible hidden window.")) {
             () throws -> UI? in
@@ -432,6 +489,12 @@ final class Bridge {
             return currentWindow(root).map { UI(window: $0, root: root) }
         }
         guard !isSignIn(state.elements) else { throw BridgeFailure("AUTH_REQUIRED", "Sign in to Gemini App.") }
+        if pid == app.processIdentifier && state.window == window && (native == nil || state.id == nil || state.id == native) {
+            observeGeneration(state, stopVisible: state.generating)
+            if let generation, generation.phase != .ended {
+                throw BridgeFailure("APP_BUSY", "A submitted Gemini response has not ended.")
+            }
+        }
         guard !state.busy else { throw BridgeFailure("APP_BUSY", "Gemini has an active response or an unsent draft.") }
         var restored = resume && owns(key, app, state)
         if resume && !restored, let id = request["conversation_id"] as? String,
@@ -475,6 +538,8 @@ final class Bridge {
             throw BridgeFailure("APP_UNAVAILABLE", "No idle ordinary Gemini composer; " + dumpHint)
         }
         researchPrepared = false
+        generation = nil
+        lastStop = nil
         remember(key, app, state)
         return details(state).merging(["restored": restored]) { _, value in value }
     }
@@ -543,6 +608,18 @@ final class Bridge {
         }
     }
 
+    func observeGeneration(_ state: UI, stopVisible: Bool) {
+        guard let active = generation, active.phase != .ended else { return }
+        let failures = axBudget.failures
+        let ended = !stopVisible && (active.baseline.failed(state) || active.baseline.reply(state) != nil
+            || active.awaitingPlan && state.elements.contains {
+                $0.matches(confirmLabels, role: kAXButtonRole) && !active.priorPlanControls.contains($0)
+            })
+        if axBudget.failures == failures {
+            generation?.phase.observe(stopVisible: stopVisible, endVisible: ended)
+        }
+    }
+
     func stop(_ app: NSRunningApplication, _ root: AXUIElement, owns: (UI) -> Bool) throws -> String {
         func buttons(verifyOwnership: Bool) throws -> [AXUIElement] {
             let failures = axBudget.failures
@@ -556,10 +633,29 @@ final class Bridge {
             guard observed, axBudget.failures == failures else {
                 throw BridgeFailure("AX_UNAVAILABLE", "Could not verify whether Gemini is generating.")
             }
+            observeGeneration(state, stopVisible: !buttons.isEmpty)
             return buttons
         }
 
-        let initial = try buttons(verifyOwnership: true)
+        let initial: [AXUIElement]
+        if let generation, generation.phase != .ended {
+            let deadline = min(axBudget.deadline, generation.stopDeadline ?? uptime() + 3)
+            self.generation?.stopDeadline = deadline
+            let error = BridgeFailure("STOP_UNCONFIRMED", "No stop control or end signal appeared after submission.")
+            guard uptime() < deadline else { throw error }
+            initial = try axBudget.withDeadline(deadline) {
+                do {
+                    return try waitFor(3, failure: error) {
+                        let next = try buttons(verifyOwnership: true)
+                        return self.generation?.phase.stopReady(stopVisible: !next.isEmpty) == true ? next : nil
+                    }
+                } catch let failure as BridgeFailure where failure.code == "TIMEOUT" {
+                    throw error
+                }
+            }
+        } else {
+            initial = try buttons(verifyOwnership: true)
+        }
         guard !initial.isEmpty else { return "idle" }
         guard let button = unique(initial) else {
             throw BridgeFailure("UNSUPPORTED", "Could not uniquely identify the stop control; " + dumpHint)
@@ -569,6 +665,7 @@ final class Bridge {
         _ = try waitFor(8, failure: BridgeFailure("STOP_FAILED", "Gemini generation did not stop.")) {
             try buttons(verifyOwnership: false).isEmpty ? true : nil
         }
+        generation?.phase = .ended
         return "stopped"
     }
 
@@ -579,7 +676,12 @@ final class Bridge {
             guard let app = runningApp() else { return ["stop_status": "idle"] }
             try requireAccessibility()
             let root = AXUIElementCreateApplication(app.processIdentifier)
-            let result = try stop(app, root) { self.owns(key, app, $0) }
+            let result = try stop(app, root) {
+                if let generation = self.generation, generation.phase != .ended {
+                    return self.session == key && self.pid == app.processIdentifier
+                }
+                return self.owns(key, app, $0)
+            }
             if let current = try? ui(app, root) { remember(key, app, current) }
             return ["stop_status": result]
         } catch let error as BridgeFailure {
@@ -620,6 +722,8 @@ final class Bridge {
             }
             try client.alive()
             try requireHidden(app)
+            let priorPlans = research ? state.elements.filter { $0.matches(confirmLabels, role: kAXButtonRole) } : []
+            generation = Generation(baseline: baseline, awaitingPlan: research, priorPlanControls: priorPlans)
             pressed = true
             try send.press("Gemini did not accept submission.")
             try client.emit(["event": "submitted"])
@@ -633,7 +737,9 @@ final class Bridge {
                 guard next.window == self.window, self.native == nil || next.id == nil || next.id == self.native else {
                     throw BridgeFailure("APP_CHANGED", "Gemini changed windows or conversations during generation.")
                 }
-                if next.failures.count > baseline.failures.count || next.failures.contains(where: { !baseline.failures.contains($0) }) {
+                if next.generating { self.generation?.phase.observe(stopVisible: true, endVisible: false) }
+                if baseline.failed(next) {
+                    self.generation?.phase = .ended
                     throw BridgeFailure("FAILED_TURN", "Gemini App reported a failed turn.")
                 }
                 if !confirmed {
@@ -647,16 +753,19 @@ final class Bridge {
                         try client.emit(["event": "plan", "text": plan])
                         try client.alive()
                         try requireHidden(app)
-                        try confirm.press("Gemini did not accept the Deep Research plan.")
                         baseline = Baseline(next)
+                        self.generation = Generation(baseline: baseline, awaitingPlan: false, priorPlanControls: [])
+                        try confirm.press("Gemini did not accept the Deep Research plan.")
                         confirmed = true
                         lastPartial = ""
                         return nil
                     }
                     if baseline.reply(next) != nil {
+                        self.generation?.phase = .ended
                         throw BridgeFailure("UNSUPPORTED", "Could not identify the Deep Research confirmation control; " + dumpHint)
                     }
                 } else if let answer = baseline.reply(next) {
+                    self.generation?.phase = .ended
                     self.remember(key, app, next)
                     return self.details(next).merging(["text": answer]) { _, value in value }
                 }
@@ -674,15 +783,18 @@ final class Bridge {
             return result
         } catch {
             axBudget.withDeadline(uptime() + 5) {
-                if let next = try? ui(app, root), next.window == window,
-                   native == nil || next.id == nil || next.id == native {
-                    if pressed {
-                        lastStop = try? stop(app, root) { _ in true }
-                    } else if input.value == text {
+                if pressed {
+                    lastStop = try? stop(app, root) { _ in true }
+                } else if let next = try? ui(app, root), next.window == window,
+                          native == nil || next.id == nil || next.id == native {
+                    if input.value == text {
                         // Clear only the unsent draft we inserted, while the window remains hidden.
                         _ = input.setValue("")
                     }
-                    if let current = try? ui(app, root) { remember(key, app, current) }
+                }
+                if generation?.phase == .ended, let current = try? ui(app, root), current.window == window,
+                   native == nil || current.id == nil || current.id == native {
+                    remember(key, app, current)
                 }
             }
             throw error
@@ -817,6 +929,7 @@ func serve(_ path: String) throws {
     }
 }
 
+#if !GEMINI_APP_BRIDGE_TEST
 do {
     guard CommandLine.arguments.count == 2 else {
         throw BridgeFailure("USAGE", "gemini-app-bridge SOCKET_PATH")
@@ -829,3 +942,4 @@ do {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)
 }
+#endif

@@ -61,7 +61,7 @@ class FakeBridge:
             self.active = key
             return dict(restored=restored, conversation_id=state['conversation_id'], model=state['model'])
         if op == 'stop':
-            if self.path.with_suffix('.stop-unconfirmed').exists():
+            if self.path.with_suffix('.stop-unconfirmed').exists() or self.sessions.get(key, {}).get('submitted_only'):
                 return dict(stop_status='unconfirmed', message='fixture could not verify the AX state')
             stopped = self.sessions.get(key, {}).pop('stopped', False)
             return dict(stop_status='stopped' if stopped else 'idle')
@@ -90,6 +90,10 @@ class FakeBridge:
             return dict(text='Research fixture answer.')
         if 'FAILED_TURN' in brief:
             return dict(ok=False, code='FAILED_TURN', message='chat.failedTurnErrorView')
+        if brief.startswith('SUBMITTED_ONLY'):
+            state['submitted_only'] = True
+            self.gate(conn, req['seconds'], timeout=True)
+            return None
         if brief.startswith(('GATE', 'TIMEOUT')):
             emit(event='partial', delta='A partial answer ')
             emit(event='partial', delta='from Gemini.')
@@ -129,6 +133,15 @@ class FakeBridge:
                 dict(action='command', command='mv renamed.txt source.txt'),
                 dict(action='finish', answer='Patch was reverted.'),
             ]
+        elif brief.startswith('SUBDIR_PATCH'):
+            local = '--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-local\n+updated\n'
+            outside = '--- a/../source.txt\n+++ b/../source.txt\n@@ -1 +1 @@\n-first\n+escaped\n'
+            state['actions'] = [
+                dict(action='patch', patch=local + outside),
+                dict(action='read', path='source.txt'),
+                dict(action='patch', patch=local),
+                dict(action='finish', answer='Subdirectory patch done.'),
+            ]
         elif brief.startswith('OUTPUT_LIMIT'):
             state['actions'] = [dict(action='command', command="yes fixture | head -n 1000"),
                                 dict(action='finish', answer='Truncation checked.')]
@@ -139,7 +152,7 @@ class FakeBridge:
         elif not prompt.startswith('Local tool result.'):
             state['actions'] = [dict(action='finish', answer='Fixture answer: ' + brief.strip())]
         action = state['actions'].pop(0)
-        block = '```action\n' + json.dumps(action) + '\n```'
+        block = '```action\n' + json.dumps(dict(action, protocol='codex-task')) + '\n```'
         return dict(text=block, conversation_id=state['conversation_id'], model=state['model'])
 
     def serve(self):

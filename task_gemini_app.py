@@ -62,7 +62,7 @@ def sweep(runs, apply, limit):
             meta = load(path.parent / 'meta.json')
         except (OSError, ValueError):
             continue
-        if run_active(path.parent, meta) or path.is_symlink() or not path.is_dir():
+        if path.is_symlink() or not path.is_dir() or run_active(path.parent, meta, recover_worker=apply):
             continue
         if apply:
             shutil.rmtree(path)

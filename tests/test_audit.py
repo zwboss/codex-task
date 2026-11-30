@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import conftest  # noqa: F401
-from task_audit import audit_data, changed_paths, command_rules, new_commits, snapshot
+from task_audit import GitError, audit_data, changed_paths, command_rules, new_commits, repo_root, snapshot, trusted_git
 from task_server import save
 from task_shell import analyze, tokens
 
@@ -30,23 +30,61 @@ class AuditTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.repo, *args], text=True).strip()
 
-    def test_snapshot_disables_git_helpers_and_system_config(self):
+    def test_snapshot_pins_git_and_scopes_config_overrides_to_app(self):
         popen = subprocess.Popen
-        calls = []
+        for engine in ('gemini-app', 'codex', 'gemini', 'claude'):
+            with self.subTest(engine=engine):
+                calls = []
 
-        def observed(argv, *args, **kwargs):
-            if argv[0] == 'git':
-                calls.append(argv)
-                self.assertIn('core.fsmonitor=false', argv)
-                self.assertIn('core.hooksPath=/dev/null', argv)
-                self.assertEqual(kwargs['env']['GIT_CONFIG_NOSYSTEM'], '1')
-            return popen(argv, *args, **kwargs)
+                def observed(argv, *args, **kwargs):
+                    calls.append(argv)
+                    self.assertEqual(argv[0], trusted_git(self.repo))
+                    self.assertTrue(Path(argv[0]).is_absolute())
+                    self.assertEqual('core.fsmonitor=false' in argv, engine == 'gemini-app')
+                    self.assertEqual('core.hooksPath=/dev/null' in argv, engine == 'gemini-app')
+                    if engine == 'gemini-app':
+                        self.assertEqual(kwargs['env']['GIT_CONFIG_NOSYSTEM'], '1')
+                    else:
+                        self.assertIsNone(kwargs['env'])
+                    return popen(argv, *args, **kwargs)
 
-        # subprocess.run and the streaming ignored-file inventory both reach Popen.
-        with patch('subprocess.Popen', side_effect=observed):
-            self.assertEqual(snapshot(self.meta, self.run.parent)['ignored_snapshot']['status'], 'complete')
-        self.assertTrue(any('status' in argv for argv in calls))
-        self.assertTrue(any('--ignored' in argv for argv in calls))
+                # subprocess.run and the ignored-file inventory both reach Popen.
+                with patch('subprocess.Popen', side_effect=observed):
+                    result = snapshot(dict(self.meta, engine=engine), self.run.parent)
+                self.assertEqual(result['ignored_snapshot']['status'], 'complete')
+                self.assertTrue(any('status' in argv for argv in calls))
+                self.assertTrue(any('--ignored' in argv for argv in calls))
+
+    def test_git_fallback_pins_a_path_outside_writable_roots(self):
+        external, bin_dir = self.base / 'external', self.repo / 'bin'
+        for directory in (external, bin_dir):
+            directory.mkdir()
+            fixture = directory / 'git'
+            fixture.write_text('#!/bin/sh\nexit 0\n')
+            fixture.chmod(0o755)
+        child = self.repo / 'subdir'
+        child.mkdir()
+        with patch('task_audit.SYSTEM_GIT', str(self.base / 'system-git-unavailable')):
+            with patch('task_audit.STARTUP_GIT', str(external / 'git')):
+                chosen = trusted_git(child)
+            self.assertEqual(chosen, str((external / 'git').resolve()))
+            with patch('task_audit.STARTUP_GIT', str(bin_dir / 'git')):
+                self.assertEqual(trusted_git(child, {'audit_git': chosen}), chosen)
+                with self.assertRaisesRegex(GitError, 'inside a workspace'):
+                    trusted_git(child)
+                with self.assertRaisesRegex(GitError, 'inside a workspace'):
+                    trusted_git(child, {'audit_git': chosen, 'writable_roots': [str(external)]})
+
+    def test_git_probe_distinguishes_plain_directory_from_repository_errors(self):
+        plain = self.base / 'plain'
+        plain.mkdir()
+        for engine in ('codex', 'gemini-app'):
+            self.assertIsNone(repo_root(plain, {'engine': engine}))
+            self.assertEqual(repo_root(self.repo, {'engine': engine}), str(self.repo.resolve()))
+        (plain / '.git').write_text('gitdir: missing\n')
+        for directory in (plain, self.base / 'missing'):
+            with self.assertRaisesRegex(GitError, 'Git repository detection failed'):
+                repo_root(directory)
 
     def test_command_rules(self):
         for cmd in ('ssh prod ls', 'scp a b:c', 'rsync a b', 'sudo systemctl restart tmp',
