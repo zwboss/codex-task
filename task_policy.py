@@ -23,6 +23,8 @@ File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is op
   network_access       with workspace-write: allow network (default false)
   ops_root             directory whose per-task subdirectory `--add-dir` may grant: only <ops_root>/<task name>
   max_concurrent       at most this many runs at once on this machine (memory); more are refused
+  notify_command       optional argv template for a run's terminal notification
+  notify_origin_env    ordered environment variable names to check at launch for the notification recipient
   deny_read            with workspace-write: paths the worker may not even read (e.g. ~/.ssh); uses a Codex
                        permission profile instead of the legacy sandbox settings
 """
@@ -33,20 +35,31 @@ from pathlib import Path
 DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, review_model=None, design_model=None,
                 draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
                 masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None,
-                sandbox='danger-full-access', network_access=False, ops_root=None, deny_read=[], max_concurrent=None)
+                sandbox='danger-full-access', network_access=False, ops_root=None, deny_read=[], max_concurrent=None,
+                notify_command=[], notify_origin_env=[])
 
 
-def path():
-    return Path(os.environ.get('CODEX_TASK_POLICY') or Path.home() / '.config/codex-task/policy.json')
+def path(env=None):
+    env = os.environ if env is None else env
+    home = Path(env['HOME']) if env.get('HOME') else Path.home()
+    return Path(env.get('CODEX_TASK_POLICY') or home / '.config/codex-task/policy.json')
 
 
-def load():
+def load(env=None):
     policy = dict(DEFAULTS)
-    p = path()
+    p = path(env)
     if p.exists():
         data = json.loads(p.read_text())
         unknown = set(data) - set(DEFAULTS)
         if unknown:
             raise SystemExit(f'codex-task: unknown policy keys in {p}: {", ".join(sorted(unknown))}')
         policy.update(data)
+    for key in ('notify_command', 'notify_origin_env'):
+        value = policy[key]
+        if not isinstance(value, list) or not all(isinstance(arg, str) and '\0' not in arg for arg in value):
+            raise SystemExit(f'codex-task: {key} in {p} must be a list of strings')
+    if policy['notify_command'] and not policy['notify_command'][0]:
+        raise SystemExit(f'codex-task: notify_command in {p} must name an executable')
+    if any(not name or '=' in name for name in policy['notify_origin_env']):
+        raise SystemExit(f'codex-task: notify_origin_env in {p} must contain valid environment variable names')
     return policy

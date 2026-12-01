@@ -4,7 +4,7 @@ Claude (Claude Code CLI reviews), or the Gemini desktop app.
 
 start reads a prompt file. send accepts text or --message-file. Runs finish
 automatically after their last turn. Sending to a finished run creates a linked
-run on the same thread. wait is the blocking completion notification for callers.
+run on the same thread. wait polls for completion. The worker can also notify the caller.
 watch streams one flushed line per milestone for monitors.
 Codex defaults: gpt-6.2-sol, high effort, never approve interactively, full access.
 Engines and what each can do: `codex-task engines`; details in docs/engines.md.
@@ -18,7 +18,8 @@ import time
 from itertools import islice
 from pathlib import Path
 
-from task_io import atomic, load, locked, save
+from task_engines import runs_directory
+from task_io import load, locked, save
 from task_results import recover_run
 
 def _default_codex():
@@ -36,7 +37,7 @@ def _default_codex():
 
 
 CODEX = _default_codex()
-RUNS = Path(os.environ.get('CODEX_TASK_RUNS', Path.home() / '.local/state/codex-task/runs')).resolve()
+RUNS = runs_directory()
 DEFAULT_MODEL = 'gpt-6.2-sol'
 DEFAULT_EFFORT = 'high'
 
@@ -332,9 +333,7 @@ def start_run(a, *, prepare=None):
                       deep_research=a.deep_research)
 
 
-def sandbox_settings(writable, engine='codex'):
-    from task_policy import load as load_policy
-    policy = load_policy()
+def sandbox_settings(policy, writable, engine='codex'):
     if policy['sandbox'] not in ('danger-full-access', 'workspace-write'):
         sys.exit(f"codex-task: 策略 sandbox 只能是 danger-full-access 或 workspace-write，不是 {policy['sandbox']}")
     deny = [str(Path(x).expanduser()) for x in policy['deny_read']
@@ -352,8 +351,12 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     from datetime import datetime
     from task_resources import launch_worker, ServiceState
     from task_audit import GitError, repo_root, trusted_git
+    from task_completion import notification_fields, start_sender
     from task_engines import EngineError, root as engine_root
+    from task_policy import load as load_policy
+    from task_results import publish_failure
 
+    policy = load_policy()
     git_meta = dict(engine=engine, writable_roots=list(writable))
     try:
         git_meta['audit_git'] = trusted_git(cwd, git_meta)
@@ -370,14 +373,15 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
                 started_unix=time.time(), git=bool(root), status='starting')
+    meta.update(notification_fields(policy, os.environ))
     if engine == 'codex':
-        meta.update(cmd=[binary or CODEX, 'app-server', '--listen', 'stdio://'], **sandbox_settings(writable))
+        meta.update(cmd=[binary or CODEX, 'app-server', '--listen', 'stdio://'], **sandbox_settings(policy, writable))
     elif engine == 'claude':
         from task_claude import PERMISSION_MODE, TOOLS
         meta.update(engine=engine, cmd=[binary], sandbox=f"tools={','.join(TOOLS)};permission={PERMISSION_MODE};new-session")
     elif engine == 'gemini-app':
         from task_gemini_app import SANDBOX
-        meta.update(sandbox_settings(writable, engine))
+        meta.update(sandbox_settings(policy, writable, engine))
         meta.update(engine=engine, cmd=[binary], sandbox='App research' if deep_research else SANDBOX,
                     deep_research=deep_research)
     else:
@@ -395,10 +399,11 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
             prepare(run, from_start=True)
         proc = launch_worker(run, meta, Path(__file__).resolve())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        meta.update(status='failed', reason=str(error), ended_unix=time.time())
-        save(run / 'meta.json', meta)
-        atomic(run / 'result.md', '')
-        atomic(run / 'exit_code', '1\n')
+        with locked(run):
+            meta = load(run / 'meta.json')
+            if not (run / 'exit_code').exists():
+                publish_failure(run, meta, str(error))
+        start_sender(run)
         proc = None
     echo_deadline = None
     coverage_reported = False
@@ -613,17 +618,23 @@ def progress(a):
 
 def wait(a):
     run = run_dir(a.run)
-    deadline = time.time() + a.timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + a.timeout
+    while time.monotonic() < deadline:
         run_meta(run)
         if (run / 'exit_code').exists():
             break
-        time.sleep(min(.25, max(0, deadline - time.time())))
+        time.sleep(min(.25, max(0, deadline - time.monotonic())))
     meta = run_meta(run)
-    done = (run / 'exit_code').exists()
+    code_path = run / 'exit_code'
+    try:
+        code = int(code_path.read_text().strip() or -1)
+    except FileNotFoundError:
+        code = None
+    else:
+        # The terminal metadata was committed before exit_code.
+        meta = load(run / 'meta.json')
     log = run / 'codex.log'
-    print(json.dumps(dict(run=str(run), done=done,
-                          exit_code=int((run / 'exit_code').read_text().strip() or -1) if done else None,
+    print(json.dumps(dict(run=str(run), done=code is not None, exit_code=code,
                           elapsed_minutes=round(elapsed(meta) / 60, 1),
                           progress=f"{status(run, meta)} | {elapsed(meta)}s | {meta.get('session_id', '-')}",
                           log_bytes=log.stat().st_size if log.exists() else 0,
@@ -783,20 +794,23 @@ def close_command(a):
 
 
 def sweep_command(a):
+    from task_engines import root
+    from task_results import sweep_runs
+
+    runs = root(RUNS, a.engine)
+    for line in sweep_runs(runs, a.apply):
+        print(json.dumps(line, ensure_ascii=False))
+    if a.engine == 'claude':
+        return
     if a.engine == 'gemini-app':
-        from task_engines import root
         from task_gemini_app import sweep
-        lines = list(sweep(root(RUNS, a.engine), a.apply, a.limit))
+        lines = list(sweep(runs, a.apply, a.limit))
         for line in lines:
             print(json.dumps(line, ensure_ascii=False))
         print(f"{'applied' if a.apply else 'dry run'}: {len(lines)} leftover temporary directory/directories")
         return
     if a.engine == 'gemini':
-        from task_engines import root
         from task_gemini import sweep_snapshots
-        from task_lifecycle import sessions
-        if a.apply:
-            sessions(root(RUNS, a.engine), recover_worker=True)
         lines = sweep_snapshots(a.apply)
         for line in lines:
             print(json.dumps(line, ensure_ascii=False))
@@ -992,10 +1006,10 @@ def main(argv=None):
         p.add_argument('--engine', choices=ENGINES, default='codex', help='whose history of the task')
         p.set_defaults(func=close_command)
     if selected is None or selected == 'sweep':
-        p = sub.add_parser('sweep', help='archive finished review, closed and idle sessions (dry run unless --apply)')
-        p.add_argument('--apply', action='store_true', help='really archive; without it only print what would happen')
+        p = sub.add_parser('sweep', help='recover abandoned runs and archive eligible sessions (dry run unless --apply)')
+        p.add_argument('--apply', action='store_true', help='recover and archive; without it only print what would happen')
         p.add_argument('--limit', type=int, help='stop after this many sessions (for a careful first pass)')
-        p.add_argument('--engine', choices=('codex', 'gemini', 'gemini-app'), default='codex',
+        p.add_argument('--engine', choices=ENGINES, default='codex',
                        help='gemini: remove leftover snapshots; gemini-app: remove leftover tool temp directories')
         p.set_defaults(func=sweep_command)
     if selected is None or selected == 'engines':

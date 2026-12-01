@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 from task_io import atomic, load, locked, process_state, save
-from task_results import TurnAnswer, turn_event
+from task_results import TurnAnswer, publish_terminal, turn_event
 
 
 def approval(method, params):
@@ -379,7 +379,18 @@ def monitor_memory(directory, events, stop):
 
 
 def worker(run, admit, finish_snapshot):
-    meta = load(run / 'meta.json')
+    from task_completion import start_sender
+
+    with locked(run):
+        meta = load(run / 'meta.json')
+        if (run / 'exit_code').exists() or meta.get('exit_code') is not None:
+            return
+        if meta.get('pid') != os.getpid() or 'pid_start_ticks' not in meta:
+            meta['pid'] = os.getpid()
+            _, ticks = process_state(meta['pid'])
+            if ticks is not None:
+                meta['pid_start_ticks'] = ticks
+            save(run / 'meta.json', meta)
     server = proc = monitor = events = None
     stop_monitor = threading.Event()
     code, reason = 1, 'startup failed'
@@ -388,12 +399,6 @@ def worker(run, admit, finish_snapshot):
         if 'resources' in meta:
             from task_resources import observe
             observe(meta['resources'])
-        meta['pid'] = os.getpid()
-        _, ticks = process_state(meta['pid'])
-        if ticks is not None:
-            meta['pid_start_ticks'] = ticks
-        if meta.get('engine') == 'gemini-app':
-            save(run / 'meta.json', meta)
         if 'resources' in meta:
             from task_resources import unit_directory
             directory = unit_directory(meta['resources'])
@@ -472,8 +477,6 @@ def worker(run, admit, finish_snapshot):
             code = 1
         atomic(run / 'result.md', server.last if server else '')
         with locked(run):
-            meta.update(status=failure_status if code else 'done', reason=reason, ended_unix=time.time())
-            save(run / 'meta.json', meta)
-            if server and server.thread_lock:
-                server.thread_lock.close()
-            atomic(run / 'exit_code', str(code) + '\n')
+            publish_terminal(run, meta, failure_status if code else 'done', reason, code,
+                             thread_lock=server and server.thread_lock)
+        start_sender(run)

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from task_io import load, save
-from task_results import recover_run
+from task_results import STARTUP_GRACE, recover_run
 
 TASK_NAME = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
 ROLES = ('work', 'review')
@@ -92,7 +92,7 @@ def run_active(run, meta, *, recover_worker=True):
         return False
     if not meta.get('pid'):
         # Still launching: treat as active for a short grace period only.
-        return time.time() - meta.get('started_unix', 0) < 600
+        return time.time() - meta.get('started_unix', 0) < STARTUP_GRACE
     return not worker_gone(meta)
 
 

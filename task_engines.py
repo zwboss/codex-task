@@ -38,6 +38,10 @@ def engine_of(meta):
     return meta.get('engine') or 'codex'
 
 
+def runs_directory():
+    return Path(os.environ.get('CODEX_TASK_RUNS', Path.home() / '.local/state/codex-task/runs')).resolve()
+
+
 def root(runs, engine):
     return runs if engine == 'codex' else runs / '.engines' / engine
 

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from task_io import load, locked, save
+from task_io import load, locked, process_state, save
 
 
 def setting(name, default, minimum, maximum):
@@ -31,7 +31,7 @@ WORKER_ENV = frozenset("""
     DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK SSL_CERT_FILE SSL_CERT_DIR
     REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS
     CODEX_HOME CODEX_SQLITE_HOME OPENAI_API_KEY OPENAI_BASE_URL
-    CODEX_TASK_RUNS CODEX_TASK_BINARY CODEX_TASK_SLICE CODEX_TASK_CPU_PERCENT
+    CODEX_TASK_RUNS CODEX_TASK_BINARY CODEX_TASK_POLICY CODEX_TASK_SLICE CODEX_TASK_CPU_PERCENT
     CODEX_TASK_MEMORY_MIB CODEX_TASK_NICE
     CODEX_TASK_SNAPSHOT_DIR CODEX_TASK_GEMINI_PREAMBLE CODEX_TASK_GEMINI_TIMEOUT
     CODEX_TASK_CLAUDE_TIMEOUT CODEX_TASK_IGNORED_SECONDS
@@ -54,6 +54,8 @@ def worker_environment(source):
     # The shims in git-guard/ read the policy from these (empty: they pass everything through).
     from task_policy import load as load_policy
     policy = load_policy()
+    if env.get('CODEX_TASK_POLICY'):
+        env['CODEX_TASK_POLICY'] = str(Path(env['CODEX_TASK_POLICY']).resolve())
     env['CODEX_TASK_PROTECTED_REPOS'] = ':'.join(os.path.expanduser(r) for r in policy['protected_repos'])
     env['CODEX_TASK_BLOCKED_SSH'] = ':'.join(policy['blocked_ssh_hosts'])
     env['CODEX_TASK_BLOCK_CLAUDE'] = '1' if policy['block_claude'] else ''
@@ -284,24 +286,38 @@ def launch_worker(run, meta, cli):
         mask = dict(mechanism='codex permission profile (deny_read)', requested=meta['deny_read'],
                     effective=meta['deny_read'], detail=None, status='profile')
     if meta.get('engine') == 'gemini-app':
-        meta['masked_paths'] = paths
         masked = list(dict.fromkeys([*paths, *meta['deny_read']]))
         mask = dict(mechanism='macOS sandbox-exec' if not meta.get('deep_research') else 'no local tools',
                     requested=masked, effective=masked, detail=None, status='profile' if masked else 'empty')
     resources['path_mask'] = mask
-    meta['resources'] = resources
-    save(run / 'meta.json', meta)
+    if not manager:
+        resources['detail'] = ('user manager unavailable; worker inherits caller cgroup' if has_affinity else
+                               'user manager unavailable; nice only (CPU affinity and cgroups unsupported on this OS)')
+    env = worker_environment(os.environ)
     cmd = [sys.executable, str(cli), '_worker', str(run)]
     log = run / 'codex.log'
     with log.open('ab') as out:
-        if not manager:
-            if has_affinity:
-                resources['detail'] = 'user manager unavailable; worker inherits caller cgroup'
-            else:
-                resources['detail'] = 'user manager unavailable; nice only (CPU affinity and cgroups unsupported on this OS)'
-            save(run / 'meta.json', meta)
-            return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                    start_new_session=True, env=worker_environment(os.environ))
+        with locked(run):
+            current = load(run / 'meta.json')
+            if (run / 'exit_code').exists() or current.get('exit_code') is not None:
+                return None
+            current.setdefault('resources', {}).update(resources)
+            if current.get('engine') == 'gemini-app':
+                current['masked_paths'] = paths
+            save(run / 'meta.json', current)
+            if not manager:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                        start_new_session=True, env=env)
+                # Record the PID before the child takes the lock, even if it dies before entering worker().
+                current['pid'] = proc.pid
+                try:
+                    _, ticks = process_state(proc.pid)
+                except ProcessLookupError:
+                    ticks = None
+                if ticks is not None:
+                    current['pid_start_ticks'] = ticks
+                save(run / 'meta.json', current)
+                return proc
         properties = [*properties_mask, *cpu_limits, f'MemoryMax={memory}M',
                       f'MemorySwapMax={min(memory, 1024)}M', f'Nice={nice}',
                       'IOSchedulingClass=idle',
@@ -312,7 +328,7 @@ def launch_worker(run, meta, cli):
         # systemd reads the anonymous file at start and removes its private
         # credential copy on teardown. No environment values are placed on argv.
         with tempfile.TemporaryFile(dir=os.environ.get('XDG_RUNTIME_DIR')) as envfile:
-            envfile.write(json.dumps(worker_environment(os.environ)).encode())
+            envfile.write(json.dumps(env).encode())
             envfile.seek(0)
             args.append(f'--property=LoadCredential=caller-env:/proc/{os.getpid()}/fd/{envfile.fileno()}')
             # Quote unit command syntax, including its specifier and env expansion.
@@ -384,32 +400,34 @@ class ServiceState:
 
 
 def finished(run):
+    from task_completion import start_sender
     from task_results import publish_failure
 
     result = os.environ.get('SERVICE_RESULT')
-    if not run.is_dir() or (result == 'success' and (run / 'exit_code').exists()):
+    if not run.is_dir():
         return
-    meta = load(run / 'meta.json')
-    resources = meta['resources']
-    cgroup_file = Path('/proc/self/cgroup')
-    group = next((s[3:] for s in cgroup_file.read_text().splitlines()
-                  if s.startswith('0::')), None) if cgroup_file.exists() else None
-    # Some managers put ExecStopPost in a .control subgroup of the unit.
-    directory = unit_directory(resources)
-    if directory is None and group:
-        for parent in (Path(group), *Path(group).parents):
-            if parent.name == resources.get('unit'):
-                resources['cgroup'] = str(parent)
-                directory = unit_directory(resources)
-                break
-    events = counters(directory, 'memory.events') if directory else {}
-    resources.update(service_result=result, memory_events=events, usage=usage(resources))
-    reason = f'worker service ended: {result} ({os.environ.get("EXIT_CODE")}, {os.environ.get("EXIT_STATUS")})'
-    if result == 'oom-kill' and events.get('oom_kill') and events.get('oom') and events.get('max'):
-        reason = f'worker killed at memory limit ({resources["memory_mib_requested"]} MiB)'
     with locked(run):
-        if result != 'success' or not (run / 'exit_code').exists():
+        meta = load(run / 'meta.json')
+        if not (run / 'exit_code').exists():
+            resources = meta['resources']
+            cgroup_file = Path('/proc/self/cgroup')
+            group = next((s[3:] for s in cgroup_file.read_text().splitlines()
+                          if s.startswith('0::')), None) if cgroup_file.exists() else None
+            # Some managers put ExecStopPost in a .control subgroup of the unit.
+            directory = unit_directory(resources)
+            if directory is None and group:
+                for parent in (Path(group), *Path(group).parents):
+                    if parent.name == resources.get('unit'):
+                        resources['cgroup'] = str(parent)
+                        directory = unit_directory(resources)
+                        break
+            events = counters(directory, 'memory.events') if directory else {}
+            resources.update(service_result=result, memory_events=events, usage=usage(resources))
+            reason = f'worker service ended: {result} ({os.environ.get("EXIT_CODE")}, {os.environ.get("EXIT_STATUS")})'
+            if result == 'oom-kill' and events.get('oom_kill') and events.get('oom') and events.get('max'):
+                reason = f'worker killed at memory limit ({resources["memory_mib_requested"]} MiB)'
             publish_failure(run, meta, reason)
+    start_sender(run, service=meta.get('resources', {}).get('mode') == 'systemd')
 
 
 if __name__ == '__main__':
@@ -417,4 +435,6 @@ if __name__ == '__main__':
         finished(Path(sys.argv[2]))
     else:
         credential = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'caller-env'
-        os.execve(sys.argv[1], sys.argv[1:], json.loads(credential.read_bytes()))
+        env = json.loads(credential.read_bytes())
+        env['CODEX_TASK_SYSTEMD_WORKER'] = '1'
+        os.execve(sys.argv[1], sys.argv[1:], env)

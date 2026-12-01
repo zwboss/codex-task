@@ -53,7 +53,7 @@ agy-ask --name login-plan --prompt-file question.md ~/code/myrepo   # 等它答�
 # 8. 收尾
 codex-task close fix-login           # 任务完成，归档它的全部会话
 codex-task tasks                     # 所有任务的状态
-codex-task sweep --apply             # 归档已结束的审查、已关闭的任务和闲置 24 小时以上的会话
+codex-task sweep --apply             # 回收失联运行，归档已结束的审查、已关闭的任务和闲置会话
 ```
 
 几条基本规则（代码里强制）：
@@ -131,6 +131,19 @@ agy-task report "$run"
 | `review_model` | 审查（`--role review`）一律用 Codex 的这个模型：不写 `--model` 就用它，别的引擎和模型启动前拒绝，服务端实际跑的模型不符时运行失败，旧审查不能续接；独立方案用 `--readonly`、不加 `--role review` |
 | `masked_paths`、`masked_ssh_identities_of` | Codex 读不到这些文件、以及这些主机的 SSH 私钥（需要用户级 systemd） |
 | `task_template` | `codex-task template` 打印这份模板 |
+| `notify_command` | 运行结束时执行的可选 argv 模板 |
+| `notify_origin_env` | 启动时按顺序读取的发起方环境变量名，取第一个非空值 |
+
+把下面两项加到用户策略文件，并在调用 `start` 或发起新一轮的 `send` 之前设置 `TASK_NOTIFY_ORIGIN`。示例中的 `notify-run` 由用户提供，接收发起方标识、运行 ID、任务名、终态和结论首行。
+
+```json
+{
+  "notify_origin_env": ["TASK_NOTIFY_ORIGIN"],
+  "notify_command": ["notify-run", "{origin}", "{run_id}", "{task}", "{status}", "{summary}"]
+}
+```
+
+启动时将 argv 模板、解析出的可执行文件路径、发起方标识和通知所需的少量环境保存到运行记录。运行结束后由独立进程发送通知，即使没有窗口在跑 `wait` 或 `watch`。命令或发起方标识缺失时跳过。通知状态写入运行目录的 `meta.json`，命令失败和 5 秒超时都不影响运行结果。占位符、续接和异常回收规则见 [运行结束通知](docs/internals.md#运行结束通知)。
 
 ## 测试
 

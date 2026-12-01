@@ -41,7 +41,7 @@ codex-task start --task cache-plan --new --model "$design_model" --readonly --cw
 | 上下文过半换会话 | 有 | 没有（agy 不报上下文大小），`progress` 显示 `unknown` | 不适用（一轮就结束） | 上下文用量未知 |
 | `audit` | 全量命令审计 | 观察到的工具调用、被拒的动作、快照覆盖范围；真实仓库前后快照照样比对 | 和 Codex 同一套：每条 Bash 命令按 Codex 的规则分析，真实仓库前后快照比对 | 同 Codex 的命令分析和工作区快照，另保留 App 往来和工具结果 |
 | `attest` | `codex-task-attest-v1`（带 `engine`、`model`、`effort`，提交钩子可以核对审查用的是哪个模型） | 拒绝（非零退出）：Gemini 的运行不能当提交审查的证据 | `codex-task-attest-v1`，字段和含义与 Codex 相同 | 拒绝 |
-| `close` / `sweep` | 归档 Codex 会话 | 只关本工具的记录、清掉遗留快照，不动 agy 自己的对话存储 | `close --engine claude` 只关本工具的记录 | 关闭本地任务、清理遗留工具临时目录，保留 App 对话 |
+| `close` / `sweep` | 归档 Codex 会话 | 只关本工具的记录、清掉遗留快照，不动 agy 自己的对话存储 | `close` 关闭本地任务，`sweep` 回收失联运行 | 关闭本地任务、清理遗留工具临时目录，保留 App 对话 |
 | `--deep-research` | — | — | — | 自动确认研究计划并保存报告 |
 
 错误信息以错误码开头（如 `codex-task: UNSUPPORTED: …`）；退出码 2 表示调用不对，3 表示环境不满足（带 `--watch` 时一律 2，回执的 `reason` 里有错误码）：
@@ -138,6 +138,8 @@ Gemini、Claude 和 Gemini App 分别使用 `.engines/gemini/`、`.engines/claud
 
 `effort`、`design_model`、`sandbox` 和 `max_concurrent` 只管 Codex。Gemini App 本地工具固定使用 macOS 沙箱，并复用 `network_access`、`ops_root` 和 `deny_read` 策略。
 
+所有引擎都支持 `notify_command` 和 `notify_origin_env`。带 `--apply` 的 `sweep` 会为所选引擎回收失联运行，先从事件恢复可用的最终答复，再补发尚未尝试的通知。配置和续接规则见 [运行结束通知](internals.md#运行结束通知)。
+
 ## agy-ask
 
 仓库里的 `agy_ask.py` 是原来 `agy-ask` 的同步入口：参数（`--xhigh`、`--model`、`--name`、`--resume`、`--prompt`/`--prompt-file`、目录）、标准输出（只有答案文件的路径）和失败时的非零退出都不变。内部启动一个 Gemini 运行并等它结束；`--name` 只当标签，不占任务名，所以同名的 `codex-task start --task <名字> --new` 照样能建任务。它仍在 `$AGY_ASK_STATE`（默认 `~/.local/state/agy-ask/<时间>-<名字>/`）留下 `answer.md` 和带 `conversation`、`run` 的 `meta.json`，依赖这个目录的脚本不受影响；`--resume` 认新旧两种目录。
@@ -147,7 +149,7 @@ Gemini、Claude 和 Gemini App 分别使用 `.engines/gemini/`、`.engines/claud
 - 宿主审计、快照、实时查询和 diff 统计使用可信的绝对 Git 路径。优先用 `/usr/bin/git`，否则用启动时解析并确认位于所有工作根之外的路径。Gemini App 的 Git 调用禁用系统配置、hooks 和 fsmonitor，旧引擎沿用原有配置。模型无法写入 Git 元数据，用户 Git 配置中已有的过滤器属于可信范围，宿主 Git 直接运行。
 - `send` 续接沿用上一轮保存的工作目录和写根，与 Codex 一致。两轮间收紧策略或用符号链接替换目录属于少见的跨轮变更，存量授权会沿用到续接。
 - 清理覆盖已登记的命令进程组，与 Codex 一致。自行另起会话的后代超出该进程组。
-- 接受两个短暂的崩溃窗口。首条提交确认与保存会话 ID 之间可能丢失续接资格，worker 发布 PID 前退出可能留下没有终态的记录。
+- 首条提交确认与保存会话 ID 之间发生崩溃时，可能丢失续接资格。清扫会在启动宽限期后处理缺少 worker PID 的遗留记录。
 - socket 校验针对其他 UID。同 UID 冒充已排除在威胁范围之外。
 - Gemini App 的宿主快照会对工作区文件计算哈希，包括策略 `deny_read` 命中的文件。文件内容留在宿主侧，模型只能经本地工具按策略读取。
 - `--add-dir` 与 Codex 一样只授予额外的可写范围，写者互斥和工作区快照仍以主工作区为准。扩展到额外目录另开任务处理。

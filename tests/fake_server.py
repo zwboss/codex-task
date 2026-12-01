@@ -39,6 +39,8 @@ def finish(status, answer=None):
     global active
     item('agentMessage', id='answer', phase='final_answer', text=message if answer is None else answer)
     event('turn/completed', turn=dict(id=active, status=status))
+    if Path('repeat-completion').exists():
+        event('turn/completed', turn=dict(id=active, status=status))
     active = None
 
 
@@ -160,6 +162,8 @@ while True:
             modelContextWindow=1000))
         emit(id='approval', method='item/commandExecution/requestApproval', params={})
         Path('created').write_text('ok')
+        if message.startswith('hold with final answer\n'):
+            item('agentMessage', id='answer', phase='final_answer', text=message.split('\n', 1)[1])
         if message == 'crash':
             os._exit(9)
         if message == 'malformed':
