@@ -75,3 +75,5 @@ if answer:
     step(4, 'agent_response', state='DONE', text_delta='')
 emit(event='result', result=dict(conversation_id=conv, status='SUCCESS', response=answer, num_turns=1,
                                  denied_actions=denied))
+if 'exit after result' in message:
+    sys.exit(7)

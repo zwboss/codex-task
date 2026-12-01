@@ -168,6 +168,18 @@ class GeminiTests(Harness):
         self.assertFalse(receipt['started'])
         self.assertIn('AUTH_REQUIRED', receipt['reason'])
 
+    def test_nonzero_exit_after_success_keeps_the_final_answer(self):
+        run = self.gstart('conclusion', 'readfile and exit after result')
+        answer = self.wait(run, 1)
+        self.assertIn('marker says edited, not committed', answer)
+        self.assertIn(f'{self.work}/marker.txt', answer)
+        meta = self.meta(run)
+        self.assertEqual((meta['status'], meta['cli_exit_code']), ('failed', 7))
+        self.assertIn('agy exit=7 status=SUCCESS', meta['reason'])
+        events = [json.loads(line) for line in (run / 'events.jsonl').read_text().splitlines()]
+        final = next(event['params'] for event in events if event['method'] == 'task/final_answer')
+        self.assertEqual((final['session'], final['text']), (meta['session_id'], answer))
+
     def test_no_commit_and_plain_directories(self):
         empty = self.base / 'empty'
         subprocess.run(['git', 'init', '-q', empty], check=True)

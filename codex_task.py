@@ -19,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 
 from task_io import atomic, load, locked, save
+from task_results import recover_run
 
 def _default_codex():
     if 'CODEX_TASK_BINARY' in os.environ:
@@ -71,9 +72,7 @@ def admit(run, meta):
             if other_key != key:
                 continue
             if worker_gone(m):
-                if m.get('engine') == 'gemini-app':
-                    from task_gemini_app_process import recover
-                    recover(other, m)
+                recover_run(other, m)
                 stale.append(other.name)
             else:
                 conflicts.append(other.name)
@@ -196,11 +195,14 @@ def attest_command(a):
     """Stable, versioned record of one run for the trading repo's commit-msg hook (schema v1)."""
     from task_audit import git_bytes
     from task_engines import EngineError, engine_of
+    from task_lifecycle import has_result
     run = run_dir(a.run)
-    meta = load(run / 'meta.json')
+    meta = run_meta(run)
     from task_engines import CAPABILITIES
     if not CAPABILITIES[engine_of(meta)]['attest']:
         raise EngineError('UNSUPPORTED', f'{engine_of(meta)} cannot attest; hint: run a Codex or Claude review')
+    if meta.get('role') == 'review' and not has_result(run):
+        raise EngineError('NO_REVIEW_RESULT', f'review {run.name} has no result.md conclusion')
     before = load(run / 'before.json') if (run / 'before.json').exists() else None
     after = load(run / 'after.json') if (run / 'after.json').exists() else None
     code = (run / 'exit_code').read_text().strip() if (run / 'exit_code').exists() else None
@@ -439,11 +441,7 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
 
 
 def run_meta(run):
-    meta = load(run / 'meta.json')
-    if meta.get('engine') == 'gemini-app':
-        from task_gemini_app_process import recover
-        return recover(run, meta)
-    return meta
+    return recover_run(run, load(run / 'meta.json'))
 
 
 def status(run, meta):
@@ -487,8 +485,7 @@ def control(a, *, prepare=None):
         mode = a.mode
     with locked(run):
         meta = load(run / 'meta.json')
-        if ((run / 'exit_code').exists() or (run / 'closing').exists() or
-                engine == 'gemini-app' and worker_gone(meta)):
+        if (run / 'exit_code').exists() or (run / 'closing').exists() or worker_gone(meta):
             path = None
         else:
             if 'status' not in meta:
@@ -505,8 +502,7 @@ def control(a, *, prepare=None):
             path = run / f'control-{time.monotonic_ns():020}-{uuid.uuid4().hex}.json'
             save(path, dict(mode=mode, message=msg))
     if path is None:
-        if engine == 'gemini-app':
-            run_meta(run)
+        run_meta(run)
         if a.cmd != 'send':
             sys.exit('run already finished')
         if not CAPABILITIES[engine]['queue']:
@@ -514,19 +510,20 @@ def control(a, *, prepare=None):
                               '(start another round instead)')
         deadline = time.monotonic() + 630
         while not (run / 'exit_code').exists():
-            if engine == 'gemini-app':
-                run_meta(run)
-                if (run / 'exit_code').exists():
-                    break
+            run_meta(run)
+            if (run / 'exit_code').exists():
+                break
             if time.monotonic() >= deadline:
                 sys.exit(f'run did not finish closing: {run}')
             time.sleep(.1)
         meta = load(run / 'meta.json')
         if not meta.get('session_id'):
             sys.exit('run has no session id')
+        from task_policy import load as load_policy
+        policy = load_policy()
+        bound = None
         if meta.get('role') == 'review':
-            from task_policy import load as load_policy
-            bound = load_policy()['review_model']
+            bound = policy['review_model']
             if bound and (engine, meta.get('reported_model')) != ('codex', bound):
                 sys.exit(f"codex-task: 这次审查最后跑的不是 Codex 的 {bound}（策略 review_model），不能续接；按策略重新开一轮审查")
         from task_engines import require
@@ -544,12 +541,11 @@ def control(a, *, prepare=None):
                 from task_lifecycle import task_dir
                 if (task_dir(runs) / f"{meta['task']}.closed").exists():
                     sys.exit(f"task {meta['task']} is closed; use start --engine gemini-app --task {meta['task']} to reopen")
-            plan_send(runs, meta, **(dict(location=lambda sid: 'active') if engine != 'codex' else {}))
-            from task_policy import load as load_policy
-            bound = load_policy()['review_model'] if meta.get('role') == 'review' else None
+            confirm = plan_send(runs, meta, location=(lambda sid: 'active') if engine != 'codex' else None,
+                                max_rounds=policy['review_rounds'])
             return launch(meta['cwd'], msg, meta['session_id'], meta['model'], meta['effort'], run.name,
                           meta.get('label'), meta.get('readonly', False), task=meta['task'], role=meta.get('role'),
-                          required_model=bound or None, **same)
+                          confirm=confirm, required_model=bound or None, **same)
     ack = run / ('ack-' + path.name)
     deadline = time.monotonic() + 120
     while not ack.exists():
@@ -557,7 +553,7 @@ def control(a, *, prepare=None):
             sys.exit(f'control receipt timed out; check {ack} before retrying')
         if (run / 'exit_code').exists() and not ack.exists():
             sys.exit(f"control failed: {load(run / 'meta.json').get('reason')}")
-        if engine == 'gemini-app' and worker_gone(meta) and not ack.exists():
+        if worker_gone(meta) and not ack.exists():
             run_meta(run)
             sys.exit('control failed: worker disappeared before acknowledging the request')
         time.sleep(.05)
@@ -617,14 +613,12 @@ def progress(a):
 
 def wait(a):
     run = run_dir(a.run)
-    meta = run_meta(run)
     deadline = time.time() + a.timeout
     while time.time() < deadline:
+        run_meta(run)
         if (run / 'exit_code').exists():
             break
         time.sleep(min(.25, max(0, deadline - time.time())))
-        if meta.get('engine') == 'gemini-app':
-            meta = run_meta(run)
     meta = run_meta(run)
     done = (run / 'exit_code').exists()
     log = run / 'codex.log'
@@ -798,7 +792,11 @@ def sweep_command(a):
         print(f"{'applied' if a.apply else 'dry run'}: {len(lines)} leftover temporary directory/directories")
         return
     if a.engine == 'gemini':
+        from task_engines import root
         from task_gemini import sweep_snapshots
+        from task_lifecycle import sessions
+        if a.apply:
+            sessions(root(RUNS, a.engine), recover_worker=True)
         lines = sweep_snapshots(a.apply)
         for line in lines:
             print(json.dumps(line, ensure_ascii=False))

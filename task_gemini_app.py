@@ -275,6 +275,7 @@ class Driver:
                 recovery = False
                 if self.research:
                     self.last = answer
+                    self.record('task/final_answer', text=self.last)
                     break
                 action = parse_action(answer)
                 if not action:
@@ -289,6 +290,7 @@ class Driver:
                 malformed = 0
                 if action['action'] == 'finish':
                     self.last = action['answer']
+                    self.record('task/final_answer', text=self.last)
                     self.record('task/tool', name='finish', status='completed', id=key)
                     break
                 if step == self.step_limit:

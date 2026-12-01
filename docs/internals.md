@@ -41,9 +41,11 @@ codex-task sweep                 # 只列出将要归档的会话
 codex-task sweep --apply         # 真正归档
 ```
 
-策略文件（README）可以规定审查任务单必须包含的句子、每个任务的审查轮数和一轮 `--confirm` 确认审；没有策略时不限。
+策略文件（README）可以规定审查任务单必须包含的句子、每个任务的审查轮数和一轮 `--confirm` 确认审。没有策略时不限。`review_rounds` 按引擎和任务统计，再按会话去重。失败且无最终答复的运行不占轮数，已完成的运行照常计数。
 
-`codex-task attest RUN` 输出一次运行的固定格式记录（`codex-task-attest-v1`：角色、是否确认轮、只读结果、退出码、会话、仓库 git 目录、HEAD、结束时每个改动文件的 SHA-256、运行期间文件是否变化 `tainted`），提交钩子可以据此核对审查确实发生过、审查时的文件内容就是要提交的内容。
+`codex-task attest RUN` 输出一次运行的固定格式记录（`codex-task-attest-v1`：角色、是否确认轮、只读结果、退出码、会话、仓库 git 目录、HEAD、结束时每个改动文件的 SHA-256、运行期间文件是否变化 `tainted`），提交钩子可以据此核对审查确实发生过、审查时的文件内容就是要提交的内容。审查的 `result.md` 缺失或只有空白时，`attest` 一律拒绝出具回执，包括状态为 `done` 的审查。
+
+Codex、Gemini CLI 和 Claude 的 `result.md` 保存同一运行里最近交付的非空最终答复。Codex 旧服务端省略阶段或传 `null` 时，整轮无阶段标记且成功结束才采用最后一条非空助手答复。进度消息保留在事件记录中。Gemini CLI 和 Claude 识别到成功的答复事件便保留正文，子进程的退出码另存为 `cli_exit_code`。后续回合失败、子进程非零退出或 worker 失联时，运行仍报告失败。异常收尾先从当前运行所属会话的事件恢复已交付的最终答复，再写入失败状态和 `exit_code`。
 
 worker 的 PATH 最前面是 `git-guard/`，里面的 `git`、`ssh`、`claude` 替身按策略文件的 `protected_repos`、`blocked_ssh_hosts`、`block_claude` 拒绝相应操作（`git commit`/`push` 加 `--no-verify` 也一样）；没有策略时直接转给真正的命令。
 
@@ -102,6 +104,8 @@ worker 与 app-server 使用同一份环境白名单。systemd 从匿名凭据�
 同时有前后快照和事件流时，会逐路径列出没有对应事件的工作区净差异，以及未体现在快照中的成功 fileChange，并在需关注数中每项计一条 `#S`。成功的单条 shell 命令或全成功的 && 链直接写入同一路径，可以解释快照差异。条件分支、失败命令和只在 Python AST 中发现的潜在写入不抵消差异。已提交或恢复的文件也可能出现在差异中。该项描述两种记录的差别，需要结合命令判断。
 
 `audit RUN` 输出完整命令 JSON；`report --full RUN` 包含同一审计、运行身份、资源、控制回执摘要、最终回复及文件快照详情。每项 findings 含 rule、effect、target、reason、possible_write。effect 表示命令意图；write 和 unknown 都要求复核。命令层汇总优先级为 write、unknown、read。退出码来自整个命令事件，不能单独证明管道中某一步生效。文件变更事件和 Git/非 Git 的前后快照提供独立证据。共享目录中的并发改动也可能进入快照。
+
+Codex App Server 拒绝含 NUL 字节的命令时，事件可能用 `<command included NUL byte>` 作为 `command`，并在 `commandActions[].command` 中保留原文。只有动作原文实际含有 NUL 字节时，命令正文为该占位符或自身含 NUL 才会收到 NUL 专用诊断。JSONL 中解码为 NUL 的 `\u0000` 转义是字节证据，解码后仍是字符序列的 `\\u0000` 和占位符字样都只是文本。正文自己含 NUL、缺少动作字节证据时，审计仍标为 unknown 并显示通用语法原因。普通命令正文照常解析。
 
 只读运行的报告头与审计 JSON 给出三档结论，新运行的 `meta.json` 保存 `readonly_verdict` 及兼容字段 `readonly_violation`。启动时为未证实，收尾时结合终态证据判定。旧记录查询时按同一规则重算，并注明来源。
 

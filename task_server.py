@@ -15,6 +15,7 @@ from pathlib import Path
 
 
 from task_io import atomic, load, locked, process_state, save
+from task_results import TurnAnswer, turn_event
 
 
 def approval(method, params):
@@ -172,10 +173,10 @@ class Server:
         result = self.rpc('turn/start', threadId=self.thread, effort=self.meta['effort'],
                           input=[dict(type='text', text=message)])
         self.turn = result['turn']['id']
+        self.turn_answer = TurnAnswer()
         self.meta.setdefault('first_turn_id', self.turn)
         for item in result['turn'].get('items', []):
             self.check_user_item(self.turn, item)
-        self.last = ''
         self.reason = None
         self.state('running', turn_id=self.turn, started=True)
 
@@ -245,10 +246,10 @@ class Server:
         if method == 'error' and p['turnId'] == self.turn and not p['willRetry']:
             self.reason = p['error']
             self.terminal_deadline = time.monotonic() + 30
-        if method == 'item/completed' and p.get('turnId') == self.turn:
-            item = p['item']
-            if item['type'] == 'agentMessage':
-                self.last = item['text']
+        turn_id, items = turn_event(method, p)
+        if turn_id is not None and turn_id == self.turn:
+            status = p['turn'].get('status') if method == 'turn/completed' else None
+            self.last = self.turn_answer.observe(items, method, status) or self.last
         if method == 'turn/completed' and p['turn']['id'] == self.turn:
             turn = p['turn']
             self.status = turn['status']

@@ -1,9 +1,8 @@
-"""Read-only milestone stream for codex-task runs on Linux and macOS."""
+"""Milestone stream for codex-task runs on Linux and macOS."""
 import heapq
 import json
 import os
 import shlex
-import shutil
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -309,13 +308,14 @@ def worker_gone(meta):
 
 
 def terminal(run, meta):
+    from task_results import recover_run
+
     code_path = run / 'exit_code'
-    if meta.get('engine') == 'gemini-app':
-        from task_gemini_app_process import recover
-        meta = recover(run, meta)
     # A published result takes precedence over PID inspection, including after PID reuse.
-    if not code_path.exists() and not worker_gone(meta):
-        return None
+    if not code_path.exists():
+        meta = recover_run(run, meta)
+        if not code_path.exists():
+            return None
     try:
         code = code_path.read_text().strip()
     except FileNotFoundError:
@@ -329,14 +329,6 @@ def terminal(run, meta):
         status = meta.get('status') or ('done' if code == '0' else 'failed')
         return code, status, detail(meta.get('reason') or status)
     if worker_gone(meta):
-        resources = meta.get('resources', {})
-        if resources.get('mode') == 'systemd' and resources.get('unit') and shutil.which('systemctl'):
-            # ExecStopPost may still be publishing the OOM/signal receipt.
-            import subprocess
-            state = subprocess.run(['systemctl', '--user', 'is-active', resources['unit']],
-                                   capture_output=True, text=True)
-            if state.stdout.strip() in ('active', 'activating', 'deactivating') or code_path.exists():
-                return None
         return 'unknown', 'failed', 'worker disappeared before writing exit_code'
     return None
 

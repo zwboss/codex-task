@@ -159,6 +159,7 @@ class AuditTests(unittest.TestCase):
             save(self.run / (phase + '.json'), baseline)
         for command, rc, expected in [
                 ('git status', 0, '只读通过'),
+                ('git branch --contains HEAD', 0, '只读通过'),
                 ('ssh host', 0, '只读未证实'),
                 ('touch /outside', 1, '只读未证实'),
                 ('true || touch /outside', 0, '只读未证实'),
@@ -170,6 +171,46 @@ class AuditTests(unittest.TestCase):
                 data, _, _ = audit_data(self.run, self.meta, self.run.parent)
                 self.assertEqual(data['readonly_verdict'], expected)
                 self.assertIn('旧记录', data['limitations'][0])
+
+    def test_nul_in_command_events_explains_unknown_in_report_and_audit(self):
+        baseline = snapshot(self.meta, self.run.parent)
+        for phase in ('before', 'after'):
+            save(self.run / (phase + '.json'), baseline)
+        save(self.run / 'meta.json', self.meta)
+        (self.run / 'exit_code').write_text('1')
+        events = self.run / 'events.jsonl'
+        cli = Path(__file__).resolve().parents[1] / 'codex_task.py'
+        reason = '命令含 NUL 字节，无法解析写入目标'
+        placeholder = '<command included NUL byte>'
+        real_nul = 'touch file\0name'
+        for command, action, diagnosed, rule, effect in (
+                (real_nul, real_nul, True, 'shell syntax', 'unknown'),
+                (placeholder, real_nul, True, 'shell syntax', 'unknown'),
+                (real_nul, None, False, 'shell syntax', 'unknown'),
+                (placeholder, None, False, 'redirect', 'unknown'),
+                (placeholder, r'touch file\u0000name', False, 'redirect', 'unknown'),
+                ('touch other', real_nul, False, 'touch', 'write')):
+            with self.subTest(command=command, action=action):
+                item = dict(type='commandExecution', command=command, id='command')
+                start = (dict(item, commandActions=[dict(type='unknown', command=action)]) if action
+                         else dict(item, command_has_nul=True))
+                complete = dict(item, status='completed', exitCode=0) if effect == 'write' else dict(
+                    item, status='failed', exitCode=-1)
+                events.write_text(''.join(json.dumps(dict(method=f'item/{phase}', params=dict(item=value))) + '\n'
+                                          for phase, value in (('started', start), ('completed', complete))))
+                if action == real_nul or command == real_nul:
+                    self.assertIn(r'\u0000', events.read_text())
+                self.assertNotIn(b'\0', events.read_bytes())
+                data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+                self.assertEqual(data['readonly_verdict'], '越界' if effect == 'write' else '只读未证实')
+                self.assertEqual(data['confirmed_write_paths'], [str(self.repo / 'other')] if effect == 'write' else [])
+                finding, = data['commands'][0]['findings']
+                self.assertEqual((finding['rule'], finding['effect']), (rule, effect))
+                self.assertEqual(finding['reason'] == reason, diagnosed)
+                for args in (('report',), ('report', '--full'), ('audit',)):
+                    output = subprocess.check_output([cli, *args, self.run], text=True)
+                    self.assertEqual(reason in output, diagnosed)
+        self.assertEqual(analyze(r"printf '%s' 'file\0name'", self.repo, self.repo), [])
 
     def test_readonly_ignored_file_change(self):
         (self.repo / '.gitignore').write_text('ignored\n')

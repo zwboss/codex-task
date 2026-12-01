@@ -277,6 +277,10 @@ class Driver:
             self.step(e.get('step_update') or {})
         elif kind == 'result':
             self.result = e.get('result') or {}
+            answer = self.result.get('response')
+            if self.result.get('status') == 'SUCCESS' and isinstance(answer, str) and answer.strip():
+                self.last = unsnap(answer, self.snap[1], self.meta['cwd'])
+                self.record('task/final_answer', turn_id=str(self.turn), text=self.last)
 
     def step(self, s):
         key = s.get('step_index')
@@ -310,25 +314,26 @@ class Driver:
         code = self.proc.wait()
         self.reader.join(timeout=3)
         self.raw.close()
-        root, workdir = self.snap
+        root, _ = self.snap
         shutil.rmtree(root, ignore_errors=True)
         self.proc = None
         r = self.result
-        answer = unsnap(r.get('response') or '', workdir, self.meta['cwd'])
+        answer = r.get('response')
+        has_answer = isinstance(answer, str) and bool(answer.strip())
         self.session = r.get('conversation_id') or self.session
         turn = str(self.turn)
         if self.killed:
             self.status = self.reason = 'interrupted'
-            self.record('task/turn_completed', turn_id=turn, status='interrupted', error=self.killed)
-        elif code == 0 and r.get('status') == 'SUCCESS' and answer.strip():
-            self.last, self.status, self.reason = answer, 'completed', 'completed'
-            self.record('task/turn_completed', turn_id=turn, status='completed')
-        elif r.get('denied_actions') and not answer.strip() and self.session and self.retries < MAX_RETRIES:
+            self.record('task/turn_completed', turn_id=turn, status='interrupted', exit_code=code, error=self.killed)
+        elif code == 0 and r.get('status') == 'SUCCESS' and has_answer:
+            self.status = self.reason = 'completed'
+            self.record('task/turn_completed', turn_id=turn, status='completed', exit_code=code)
+        elif r.get('denied_actions') and not has_answer and self.session and self.retries < MAX_RETRIES:
             # A denied command ends a headless turn with no text: tell it and let it continue.
             self.retries += 1
             self.record('task/notice', kind='denied_retry', message=f'denied {len(r["denied_actions"])} action(s); '
                         f'asking again ({self.retries}/{MAX_RETRIES})')
-            self.record('task/turn_completed', turn_id=turn, status='denied')
+            self.record('task/turn_completed', turn_id=turn, status='denied', exit_code=code)
             self.pending.appendleft(('retry', RETRY_NOTE))
         else:
             err = self.stderr_path.read_text(errors='replace')[-1500:] if self.stderr_path.exists() else ''
@@ -336,9 +341,9 @@ class Driver:
             self.status = 'failed'
             self.reason = (('AUTH_REQUIRED: run `agy` once interactively to log in. ' if auth else '')
                            + f'agy exit={code} status={r.get("status", "NO_RESULT")}'
-                           + ('' if answer.strip() else ', empty answer') + (f': {err.strip()[-300:]}' if err.strip() else ''))
-            self.record('task/turn_completed', turn_id=turn, status='failed', error=self.reason)
-        self.state('idle', session_id=self.session, retries=self.retries,
+                           + ('' if has_answer else ', empty answer') + (f': {err.strip()[-300:]}' if err.strip() else ''))
+            self.record('task/turn_completed', turn_id=turn, status='failed', exit_code=code, error=self.reason)
+        self.state('idle', session_id=self.session, retries=self.retries, cli_exit_code=code,
                    denied_actions=self.meta.get('denied_actions', 0) + len(r.get('denied_actions') or []))
 
     def kill(self, why):

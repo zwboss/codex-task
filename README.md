@@ -123,7 +123,7 @@ agy-task report "$run"
 |---|---|
 | `effort` | 只接受这个推理强度 |
 | `review_phrases` | 审查任务单必须包含的句子 |
-| `review_rounds`、`confirm_phrase` | 每个任务最多几轮审查；之后可再开一轮 `--confirm` 确认审（任务单需含 `confirm_phrase`） |
+| `review_rounds`、`confirm_phrase` | 每个任务最多几轮审查，按会话去重。失败且无最终答复的运行不占轮数，已完成的运行照常计数。审查的 `result.md` 缺失或只有空白时，`attest` 一律拒绝出具回执。达到上限后可开一轮 `--confirm` 确认审（任务单需含 `confirm_phrase`） |
 | `design_model`、`draft_markers` | 用这个模型出方案时，任务单里不能出现这些词（防止把自己的草稿喂给独立方案） |
 | `protected_repos` | Codex 在这些仓库里不能 `git commit` / `git push` |
 | `blocked_ssh_hosts` | Codex 不能 ssh 到匹配的主机（shell 通配符） |

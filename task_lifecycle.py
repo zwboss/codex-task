@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from task_io import load, save
+from task_results import recover_run
 
 TASK_NAME = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
 ROLES = ('work', 'review')
@@ -85,9 +86,8 @@ def runs_of(runs, name):
 
 def run_active(run, meta, *, recover_worker=True):
     from task_watch import worker_gone
-    if recover_worker and meta.get('engine') == 'gemini-app':
-        from task_gemini_app_process import recover
-        meta = recover(run, meta)
+    if recover_worker:
+        meta = recover_run(run, meta)
     if (run / 'exit_code').exists() or meta.get('admitted') is False and meta.get('status') in ('failed', 'rejected'):
         return False
     if not meta.get('pid'):
@@ -153,6 +153,48 @@ def fork_source(runs, source):
     return sid
 
 
+def has_result(run):
+    try:
+        return bool((run / 'result.md').read_text(encoding='utf-8', errors='replace').strip())
+    except FileNotFoundError:
+        return False
+
+
+def review_history(history):
+    reviews = [(r, m) for r, m in history if m.get('role') == 'review']
+    # Older continuations did not copy the confirmation flag to the child run.
+    confirmation_ids = {m.get('session_id') or r.name for r, m in reviews if m.get('confirm')}
+    rounds, confirms = set(), {}
+    for run, meta in reviews:
+        meta = recover_run(run, meta)
+        sid = meta.get('session_id')
+        status = meta.get('status')
+        if (not sid and status in ('failed', 'rejected')) or (status == 'failed' and not has_result(run)):
+            continue
+        review_id = sid or run.name
+        if review_id in confirmation_ids:
+            confirms.setdefault(review_id, run.name)
+        else:
+            rounds.add(review_id)
+    return rounds, confirms, confirmation_ids
+
+
+def check_review_limit(name, rounds, confirms, confirm, max_rounds):
+    if max_rounds is None:
+        return
+    if confirm:
+        if len(rounds) < max_rounds:
+            raise TaskError(f'task {name} has {len(rounds)} review rounds; --confirm is only for the fixes '
+                            'made after the second round')
+        if confirms:
+            raise TaskError(f'task {name} already had its confirmation round ({next(iter(confirms.values()))}); '
+                            'the workflow allows one (CLAUDE.md)')
+    elif len(rounds) >= max_rounds:
+        raise TaskError(f'task {name} already had {len(rounds)} review rounds; the policy allows {max_rounds}. '
+                        'If the second round led to fixes, start one confirmation round with --confirm '
+                        '(only the fixes); otherwise adjudicate, re-scope or re-rule')
+
+
 def plan_start(runs, name, role, new, confirm=False, max_rounds=None, location=None, share=None):
     """Decide how a start continues the task. Call while holding task_lock.
 
@@ -170,25 +212,9 @@ def plan_start(runs, name, role, new, confirm=False, max_rounds=None, location=N
     busy = [r.name for r, m in history if m.get('role', 'work') == 'work' and run_active(r, m)]
     if role == 'work' and busy:
         raise TaskError(f'task {name} is busy (running: {", ".join(busy)}); use send to steer it')
-    if role == 'review':
-        # a review that failed before the server gave it a session (a refused model, say) is not a round
-        reviews = [(r, m) for r, m in history if m.get('role') == 'review'
-                   and (m.get('session_id') or m.get('status') not in ('failed', 'rejected'))]
-        rounds = {m.get('session_id') or r.name for r, m in reviews if not m.get('confirm')}
-        confirms = [r.name for r, m in reviews if m.get('confirm')]
-        if max_rounds is None:
-            pass  # no round limit configured (task_policy review_rounds)
-        elif confirm:
-            if len(rounds) < max_rounds:
-                raise TaskError(f'task {name} has {len(rounds)} review rounds; --confirm is only for the fixes '
-                                'made after the second round')
-            if confirms:
-                raise TaskError(f'task {name} already had its confirmation round ({confirms[0]}); the workflow '
-                                'allows one (CLAUDE.md)')
-        elif len(rounds) >= max_rounds:
-            raise TaskError(f'task {name} already had {len(rounds)} review rounds; the policy allows {max_rounds}. '
-                            'If the second round led to fixes, start one confirmation round with --confirm '
-                            '(only the fixes); otherwise adjudicate, re-scope or re-rule')
+    if role == 'review' and max_rounds is not None:
+        rounds, confirms, _ = review_history(history)
+        check_review_limit(name, rounds, confirms, confirm, max_rounds)
     closed.unlink(missing_ok=True)
     if role == 'review':
         return None, None, ''
@@ -224,7 +250,7 @@ def last_activity(run, meta):
     return time.time()
 
 
-def sessions(runs):
+def sessions(runs, *, recover_worker=False, only_task=None):
     """session_id -> dict(task, roles, runs, active, last)."""
     out = {}
     for path in runs.glob('*/meta.json'):
@@ -232,15 +258,17 @@ def sessions(runs):
             meta = load(path)
         except (OSError, ValueError):
             continue
+        run = path.parent
+        if recover_worker and (only_task is None or meta.get('task') == only_task):
+            meta = recover_run(run, meta)
         sid = meta.get('session_id')
         if not sid:
             continue
-        run = path.parent
         s = out.setdefault(sid, dict(task=meta.get('task'), roles=set(), runs=[], active=False, last=0))
         s['task'] = s['task'] or meta.get('task')
         s['roles'].add(meta.get('role', 'work') if meta.get('task') else 'legacy')
         s['runs'].append(run.name)
-        s['active'] |= run_active(run, meta)
+        s['active'] |= run_active(run, meta, recover_worker=False)
         s['last'] = max(s['last'], last_activity(run, meta))
     return out
 
@@ -311,7 +339,7 @@ def untracked(runs, now):
 def sweep(runs, codex, apply, only_task=None, limit=None):
     now = time.time()
     lines = []
-    for sid, s in sorted(sessions(runs).items(), key=lambda kv: kv[1]['last']):
+    for sid, s in sorted(sessions(runs, recover_worker=apply, only_task=only_task).items(), key=lambda kv: kv[1]['last']):
         if only_task and s['task'] != only_task:
             continue
         if session_location(sid) != 'active':
@@ -347,7 +375,7 @@ def close(runs, codex, name):
 def task_table(runs, location=None):
     location = location or session_location
     rows = {}
-    for sid, s in sessions(runs).items():
+    for sid, s in sessions(runs, recover_worker=True).items():
         if not s['task']:
             continue
         r = rows.setdefault(s['task'], dict(runs=0, active_sessions=0, archived_sessions=0, running=False, last=0))
@@ -361,11 +389,19 @@ def task_table(runs, location=None):
     return sorted(rows.items(), key=lambda kv: -kv[1]['last'])
 
 
-def plan_send(runs, meta, location=None):
-    """A send that reopens a finished run of a task. Call while holding task_lock."""
-    if (location or session_location)(meta['session_id']) == 'archived':
-        raise TaskError(f"session of task {meta['task']} is archived; use start --task {meta['task']} to continue")
-    busy = [r.name for r, m in runs_of(runs, meta['task'])
-            if m.get('session_id') == meta['session_id'] and run_active(r, m)]
+def plan_send(runs, meta, location=None, *, max_rounds=None):
+    """Check whether a finished session can reopen and return its confirmation flag. Hold task_lock."""
+    name, sid = meta['task'], meta['session_id']
+    if (location or session_location)(sid) == 'archived':
+        raise TaskError(f"session of task {name} is archived; use start --task {name} to continue")
+    history = runs_of(runs, name)
+    busy = [r.name for r, m in history if m.get('session_id') == sid and run_active(r, m)]
     if busy:
-        raise TaskError(f"task {meta['task']} is busy (running: {', '.join(busy)}); send to that run instead")
+        raise TaskError(f"task {name} is busy (running: {', '.join(busy)}); send to that run instead")
+    if meta.get('role') != 'review':
+        return False
+    rounds, confirms, confirmation_ids = review_history(history)
+    confirm = sid in confirmation_ids
+    if sid not in rounds and sid not in confirms:
+        check_review_limit(name, rounds, confirms, confirm, max_rounds)
+    return confirm

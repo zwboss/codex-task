@@ -126,6 +126,67 @@ class EffectTests(unittest.TestCase):
         self.assertIn(('git commit', 'unknown', 'unknown'), self.hits('git -C "$repo" commit'))
         self.assertFalse(self.hits("echo 'git stash pop'; git -C 'git push' status"))
 
+    def test_git_queries_and_mutations(self):
+        reads = {
+            'branch': ('', '--contains HEAD', '--no-contains=HEAD', '--contains', '--merged HEAD', '--no-merged',
+                       '--list "topic*"', '-l -- "topic*"', '-avv -q --color=always --column=plain',
+                       '-r -v --no-color --no-column --no-quiet', '--show-current',
+                       '--format "%(refname)" --sort=refname --points-at HEAD', '--points-at=HEAD -- "topic*"'),
+            'tag': ('', '-l "v*"', '--list --sort refname "v*"', '--contains HEAD "v*"',
+                    '--points-at=HEAD', '-ln2 "v*"'),
+            'remote': ('', '-v', '-vv', '-vv show -n origin', '--verbose show -n origin', 'show origin',
+                       'get-url --all origin'),
+            'stash': ('list', 'show -p stash@{0}'),
+            'worktree': ('list --porcelain -z',),
+            'config': ('--get remote.origin.url', '--get-all remote.origin.url', '--get-regexp "^remote\\."',
+                       '--get-urlmatch http https://example.org/', '--list --show-origin --show-scope --name-only',
+                       '-l', '-lz', '--show-origin --local user.name', '--get --type bool core.bare',
+                       'get -f config --default Example user.name', 'list --local'),
+        }
+        for verb, args in reads.items():
+            for arg in args:
+                cmd = f'git {verb} {arg}'.rstrip()
+                with self.subTest(cmd=cmd):
+                    for command in (cmd, f"ssh host '{cmd}'"):
+                        self.assertFalse(any(effect != 'read' for _, effect, _ in self.hits(command)), command)
+        writes = {
+            'branch': ('topic', '-- topic', '--format="%(refname)" topic', '--sort refname topic', '-l --no-list topic',
+                       '-d topic', '-D topic', '-m topic renamed', '-M topic renamed', '-c topic copy',
+                       '-C topic copy', '-f topic', '-qD topic', '--list -d topic',
+                       '--set-upstream-to=origin/main topic', '-u origin/main topic', '--unset-upstream topic',
+                       '--edit-description topic'),
+            'tag': ('v1', '-- v1', '--sort refname v1', '-d v1', '-ld v1', '--list --force v1', '-am release v1'),
+            'remote': ('add origin https://example.org/repo', 'set-url origin https://example.org/repo',
+                       '-vv update', 'remove origin'),
+            'stash': ('', 'pop', 'push -m example', 'show --output=patch.txt', 'list --output log.txt'),
+            'worktree': ('add checkout', 'remove checkout', 'prune'),
+            'config': ('user.name Example', '--unset user.name', 'set --append user.name Example', 'edit'),
+        }
+        for verb, args in writes.items():
+            for arg in args:
+                cmd = f'git {verb} {arg}'.rstrip()
+                with self.subTest(cmd=cmd):
+                    self.assertIn((f'git {verb}', 'write', 'project'), self.hits(cmd))
+        self.assertIn(('git branch', 'unknown', 'project'), self.hits('git branch --unrecognized'))
+
+    def test_git_config_unknown_options_and_incomplete_queries(self):
+        for args in ('--unknown user.name', '--unknown --list', 'get --unknown user.name',
+                     '--unknown --unset user.name', '--get', '--show-scope', '--list user.name',
+                     '--get user.name value extra', '--list --get user.name'):
+            with self.subTest(args=args):
+                self.assertEqual(self.hits('git config ' + args), {('git config', 'unknown', 'project')})
+
+    def test_git_stash_query_records_each_output_path(self):
+        for verb in ('list', 'show'):
+            with self.subTest(verb=verb):
+                command = f'git stash {verb} --output first -- --output=/tmp/second --output third'
+                findings = analyze(command, '/work/sub', '/work')
+                self.assertEqual([(f['effect'], f['target'], f['detail']) for f in findings], [
+                    ('write', 'project', '/work/sub/first'),
+                    ('write', 'temp', '/tmp/second'),
+                    ('write', 'project', '/work/sub/third'),
+                ])
+
     def test_destinations_and_sensitive_paths(self):
         for cmd, rule in [
             ('echo x 2>>', 'redirect'),

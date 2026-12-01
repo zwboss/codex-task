@@ -35,9 +35,9 @@ def item(kind, **fields):
     event('item/completed', turnId=active, item=dict(type=kind, **fields))
 
 
-def finish(status):
+def finish(status, answer=None):
     global active
-    item('agentMessage', id='answer', text=message)
+    item('agentMessage', id='answer', phase='final_answer', text=message if answer is None else answer)
     event('turn/completed', turn=dict(id=active, status=status))
     active = None
 
@@ -125,9 +125,35 @@ while True:
         if not message.startswith('noecho'):
             text = 'wrong' if message == 'mismatch' else message
             item('userMessage', content=[dict(type='text', text=text)], id='input')
+        if message.startswith(('fail without result\n', 'done without result\n')):
+            item('agentMessage', id='commentary', phase='commentary', text='working')
+            status = 'failed' if message.startswith('fail') else 'completed'
+            if status == 'completed':
+                item('agentMessage', id='unphased-progress', text='still working')
+            fields = dict(error='usage limit reached') if status == 'failed' else {}
+            event('turn/completed', turn=dict(id=active, status=status, **fields))
+            active = None
+            continue
+        if message == 'fail with blank result':
+            item('agentMessage', id='commentary', phase='commentary', text='working')
+            finish('failed', answer=' \n\t')
+            continue
+        if message.startswith('fail with result\n'):
+            finish('failed')
+            continue
+        if message == 'instant exit after result':
+            finish('completed')
+            os._exit(7)
+        if message.startswith(('legacy omitted\n', 'legacy null\n')):
+            item('agentMessage', id='progress', text='working')
+            fields = dict(phase=None) if message.startswith('legacy null') else {}
+            item('agentMessage', id='answer', text='legacy conclusion', **fields)
+            event('turn/completed', turn=dict(id=active, status='completed'))
+            active = None
+            continue
         item('commandExecution', command='pwd', exitCode=0, id=active)
         item('fileChange', id='edit', changes=[dict(path='created')])
-        item('agentMessage', id='commentary', text='working')
+        item('agentMessage', id='commentary', phase='commentary', text='working')
         event('turn/plan/updated', turnId=active, plan=[dict(step='edit', status='inProgress')])
         event('thread/tokenUsage/updated', turnId=active, tokenUsage=dict(
             total=dict(totalTokens=3), last=dict(inputTokens=600 if 'bigcontext' in message else 100),

@@ -36,10 +36,10 @@ class ClaudeTests(Harness):
         file.write_text(text)
         return file
 
-    def review(self, task, prompt, *flags, new=True, code=0):
+    def review(self, task, prompt, *flags, new=True, started=True, code=0):
         p = self.run_cli('start', '--engine', 'claude', '--task', task, *(('--new',) if new else ()), '--role', 'review',
                          '--readonly', *flags, '--cwd', self.work, '--prompt-file', self.prompt_file(prompt + RULE))
-        self.assertEqual(p.returncode == 0, code == 0, (p.stdout, p.stderr))   # a run refused at start fails start
+        self.assertEqual(p.returncode == 0, started, (p.stdout, p.stderr))
         run = Path(json.loads(p.stdout.splitlines()[0])['run'])
         self.wait(run, code)
         return run
@@ -108,7 +108,7 @@ class ClaudeTests(Harness):
         self.assertIn('review brief must contain', p.stderr)
 
     def test_a_session_that_is_not_confined_never_works(self):
-        run = self.review('leak', 'leaky', code=1)
+        run = self.review('leak', 'leaky', started=False, code=1)
         meta = self.meta(run)
         self.assertEqual(meta['status'], 'failed')
         self.assertIn('CONFINEMENT_UNAVAILABLE', meta['reason'])
@@ -116,8 +116,28 @@ class ClaudeTests(Harness):
         methods = [json.loads(x)['method'] for x in (run / 'events.jsonl').read_text().splitlines()]
         self.assertNotIn('task/message', methods)
         p = self.run_cli('attest', run)
-        record = json.loads(p.stdout)
-        self.assertEqual((record['status'], record['exit_code']), ('failed', 1))      # a failed run is not evidence
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, '')
+        self.assertIn('NO_REVIEW_RESULT', p.stderr)
+
+    def test_failure_after_progress_has_no_final_answer(self):
+        run = self.review('progress', 'fail after progress', code=1)
+        self.assertEqual((run / 'result.md').read_text(), '')
+        self.assertEqual(self.meta(run)['status'], 'failed')
+        self.assertIn('claude exit=6', self.meta(run)['reason'])
+        self.assertIn('Looking at the workspace.', self.cli('progress', run))
+        receipt = self.run_cli('attest', run)
+        self.assertNotEqual(receipt.returncode, 0)
+        self.assertEqual(receipt.stdout, '')
+        self.assertIn('NO_REVIEW_RESULT', receipt.stderr)
+
+    def test_nonzero_exit_after_success_keeps_the_final_answer(self):
+        run = self.review('conclusion', 'exit after result', code=1)
+        self.assertEqual((run / 'result.md').read_text(), 'review: exit after result' + RULE)
+        self.assertIn('claude exit=7 result=success', self.meta(run)['reason'])
+        self.assertEqual(self.meta(run)['cli_exit_code'], 7)
+        record = self.attest(run)
+        self.assertEqual((record['status'], record['exit_code']), ('failed', 1))
 
     def test_a_write_in_the_workspace_is_a_violation(self):
         run = self.review('writer', 'writes')
@@ -209,7 +229,7 @@ class ClaudeTests(Harness):
         return run
 
     def test_a_missing_login_says_so(self):
-        run = self.review('nolog', 'auth', code=1)
+        run = self.review('nolog', 'auth', started=False, code=1)
         self.assertIn('AUTH_REQUIRED', self.meta(run)['reason'])
 
     def test_without_the_cli_nothing_starts(self):

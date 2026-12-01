@@ -8,7 +8,7 @@ from task_shell import ROOT_HOSTS
 
 TIERS = ('需关注', '远端未判定', '本地未判定', '预期内写入', '只读')
 GIT_CONTROL = set(
-    'commit push tag reset checkout switch stash rebase merge cherry-pick branch config pull update-ref am'.split()
+    'commit push tag reset checkout switch stash rebase merge cherry-pick branch config pull update-ref am remote worktree'.split()
 )
 
 
@@ -133,8 +133,10 @@ def review_groups(data, readonly, repository=None):
                 preview += '…'
             details[tier].append(f"#{n} {' | '.join(labels)} exit={cmd['exit_code']}  {preview}")
         if grouped[2]:
-            for rule in dict.fromkeys(f['rule'] for f in grouped[2]):
-                local[rule].append('#' + str(n))
+            labels = {f"{f['rule']} ({f['reason']})" if f['rule'] == 'shell syntax' else f['rule']
+                      for f in grouped[2]}
+            for label in labels:
+                local[label].append('#' + str(n))
         if grouped[3]:
             expected.update(set(f['rule'] for f in grouped[3]))
     serial = 0

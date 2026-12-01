@@ -7,6 +7,7 @@ import unittest.mock
 import time
 from pathlib import Path
 
+from task_lifecycle import plan_start, task_lock
 from test_runner import CLI, ROOT, Harness
 
 
@@ -167,6 +168,126 @@ class LifecycleTests(Harness):
         self.assertIn('already had 2 review rounds', p.stderr)
         self.assertIn('--confirm', p.stderr)
 
+    def test_failed_review_with_blank_or_missing_result_allows_retry(self):
+        rule = '\n假设实现有错，专找反例。按现实中会不会发生 × 影响多大排序。'
+        flags = ('--role', 'review', '--readonly')
+        self.wait(self.task_start('review', 'instant first' + rule, '--new', *flags))
+        failed = self.task_start('review', 'fail without result' + rule, *flags)
+        self.wait(failed, 1)
+        self.assertEqual(self.meta(failed)['status'], 'failed')
+        self.assertTrue(self.meta(failed)['session_id'])
+        self.assertEqual(json.loads(self.cli('progress', failed))['agent_message'], 'working')
+        result = failed / 'result.md'
+        self.assertEqual(result.read_text(), '')
+        for contents in ('', ' \n\t', None):
+            with self.subTest(contents=contents):
+                if contents is None:
+                    result.unlink()
+                else:
+                    result.write_text(contents)
+                receipt = self.run_cli('attest', failed)
+                self.assertNotEqual(receipt.returncode, 0)
+                self.assertEqual(receipt.stdout, '')
+                self.assertIn('NO_REVIEW_RESULT', receipt.stderr)
+                with task_lock(failed.parent, 'review'):
+                    self.assertEqual(plan_start(failed.parent, 'review', 'review', False, max_rounds=2),
+                                     (None, None, ''))
+        retry = self.task_start('review', 'instant retry' + rule, *flags)
+        self.wait(retry)
+        self.assertNotEqual(self.meta(retry)['session_id'], self.meta(failed)['session_id'])
+        resumed = self.run_cli('send', failed, 'instant late conclusion')
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn('already had 2 review rounds', resumed.stderr)
+
+    def test_completed_review_without_a_final_answer_counts_but_cannot_attest(self):
+        rule = '\n假设实现有错，专找反例。按现实中会不会发生 × 影响多大排序。'
+        task = 'review'
+        flags = ('--role', 'review', '--readonly')
+        run = self.task_start(task, 'done without result' + rule, '--new', *flags)
+        self.assertEqual(self.wait(run), '')
+        self.assertEqual(self.meta(run)['status'], 'done')
+        result = run / 'result.md'
+        for contents in ('', ' \n\t', None):
+            with self.subTest(contents=contents):
+                if contents is None:
+                    result.unlink()
+                else:
+                    result.write_text(contents)
+                receipt = self.run_cli('attest', run)
+                self.assertNotEqual(receipt.returncode, 0)
+                self.assertEqual(receipt.stdout, '')
+                self.assertIn('NO_REVIEW_RESULT', receipt.stderr)
+        self.wait(self.task_start(task, 'instant second' + rule, *flags))
+        file = self.base / 'third-review'
+        file.write_text('instant third' + rule)
+        p = self.run_cli('start', '--task', task, *flags, '--cwd', self.work, '--prompt-file', file)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('already had 2 review rounds', p.stderr)
+
+    def test_legacy_review_with_unphased_messages_can_attest(self):
+        rule = '\n假设实现有错，专找反例。按现实中会不会发生 × 影响多大排序。'
+        for mode in ('omitted', 'null'):
+            with self.subTest(mode=mode):
+                run = self.task_start(f'legacy-{mode}', f'legacy {mode}' + rule, '--new', '--role', 'review', '--readonly')
+                self.assertEqual(self.wait(run), 'legacy conclusion')
+                receipt = json.loads(self.cli('attest', run))
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('done', 0))
+
+    def test_sweep_recovers_dead_review_before_archiving_and_counting_it(self):
+        runs = self.base / 'runs'
+        run = runs / 'review-run'
+        run.mkdir(parents=True)
+        sid = 'review-session'
+        rollout = self.base / 'codex-home' / 'sessions' / f'rollout-{sid}.jsonl'
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text('{}\n')
+        meta = dict(task='review', role='review', readonly=True, status='running', session_id=sid,
+                    pid=os.getpid(), pid_start_ticks=-1, started_unix=time.time())
+        (run / 'meta.json').write_text(json.dumps(meta))
+        events = [
+            dict(method='item/completed', params=dict(threadId=sid, turnId='legacy',
+                 item=dict(type='agentMessage', text='legacy conclusion'))),
+            dict(method='turn/completed', params=dict(threadId=sid, turn=dict(id='legacy', status='completed'))),
+            dict(method='item/completed', params=dict(threadId=sid, turnId='unfinished',
+                 item=dict(type='agentMessage', text='unfinished progress'))),
+        ]
+        (run / 'events.jsonl').write_text(''.join(json.dumps(event) + '\n' for event in events))
+        self.assertIn('would archive', self.cli('sweep'))
+        self.assertEqual(self.meta(run), meta)
+        self.assertFalse((run / 'result.md').exists())
+        self.assertFalse((run / 'exit_code').exists())
+        self.assertIn('applied: 1 session(s)', self.cli('sweep', '--apply'))
+        self.assertEqual(self.wait(run, 1), 'legacy conclusion')
+        self.assertEqual(self.location(sid), 'archived')
+        receipt = json.loads(self.cli('attest', run))
+        self.assertEqual((receipt['status'], receipt['exit_code']), ('failed', 1))
+        with task_lock(runs, 'review'):
+            with self.assertRaisesRegex(SystemExit, 'already had 1 review rounds'):
+                plan_start(runs, 'review', 'review', False, max_rounds=1)
+
+    def test_review_sends_count_once_when_session_has_a_result(self):
+        rule = '\n假设实现有错，专找反例。按现实中会不会发生 × 影响多大排序。'
+        flags = ('--role', 'review', '--readonly')
+        failed = self.task_start('review', 'fail without result' + rule, '--new', *flags)
+        self.wait(failed, 1)
+        child = Path(json.loads(self.cli('send', failed, 'instant conclusion'))['run'])
+        self.wait(child)
+        extra = Path(json.loads(self.cli('send', child, 'fail with result\nadditional conclusion'))['run'])
+        self.wait(extra, 1)
+        sid = self.meta(failed)['session_id']
+        self.assertEqual(self.meta(child)['session_id'], sid)
+        self.assertEqual(self.meta(extra)['session_id'], sid)
+        self.assertEqual(json.loads(self.cli('attest', child))['exit_code'], 0)
+        self.assertEqual(json.loads(self.cli('attest', extra))['exit_code'], 1)
+        second = self.task_start('review', 'fail with result' + rule, *flags)
+        self.wait(second, 1)
+        self.assertNotEqual(self.meta(second)['session_id'], sid)
+        file = self.base / 'third-review'
+        file.write_text('instant third' + rule)
+        p = self.run_cli('start', '--task', 'review', *flags, '--cwd', self.work, '--prompt-file', file)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('already had 2 review rounds', p.stderr)
+
     def test_one_confirmation_round_after_two_reviews(self):
         rule = '\n假设实现有错，专找反例。按现实中会不会发生 × 影响多大排序。'
         self.wait(self.task_start('cf', 'instant impl', '--new'))
@@ -184,8 +305,11 @@ class LifecycleTests(Harness):
                          '--prompt-file', weak)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('只审第二轮之后的修复点', p.stderr)
-        run = self.task_start('cf', 'instant confirm' + rule + '只审第二轮之后的修复点', '--role', 'review', '--readonly',
-                              '--confirm')
+        for _ in range(2):
+            failed = self.task_start('cf', 'fail without result' + rule + '只审第二轮之后的修复点',
+                                     '--role', 'review', '--readonly', '--confirm')
+            self.wait(failed, 1)
+        run = Path(json.loads(self.cli('send', failed, 'instant confirm'))['run'])
         self.wait(run)
         self.assertTrue(self.meta(run)['confirm'])
         record = json.loads(self.cli('attest', run.name))
@@ -194,6 +318,10 @@ class LifecycleTests(Harness):
         import hashlib
         self.assertEqual(record['files']['existing'], hashlib.sha256(b'existing').hexdigest())
         self.assertIsInstance(record['tainted'], bool)  # the fixture's own wire file changes during a run
+        # Historical send records omitted the child's confirmation flag.
+        legacy = self.meta(run)
+        legacy.pop('confirm')
+        (run / 'meta.json').write_text(json.dumps(legacy))
         p = self.run_cli('start', '--task', 'cf', '--role', 'review', '--readonly', '--confirm', '--cwd', self.work,
                          '--prompt-file', file)
         self.assertNotEqual(p.returncode, 0)

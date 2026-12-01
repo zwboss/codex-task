@@ -4,7 +4,8 @@ import os
 import signal
 import time
 
-from task_io import atomic, load, locked, process_state, save
+from task_io import load, locked, process_state
+from task_results import publish_failure
 
 PROCESS_FILE = 'local_process.json'
 
@@ -53,9 +54,4 @@ def recover(run, meta):
             marker.unlink()
 
         reason = 'worker disappeared before writing exit_code'
-        if not (run / 'result.md').exists():
-            atomic(run / 'result.md', reason + '\n')
-        current.update(status='failed', reason=reason, ended_unix=time.time())
-        save(run / 'meta.json', current)
-        atomic(run / 'exit_code', '1\n')
-        return current
+        return publish_failure(run, current, reason, empty_result=reason + '\n')

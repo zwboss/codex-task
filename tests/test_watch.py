@@ -229,15 +229,19 @@ class WatchTests(unittest.TestCase):
                          dict(pid=os.getpid(), run=str(self.run), cmd=['codex', 'app-server']),
                          dict(pid=os.getpid(), run=str(self.run), cmd=['codex', 'exec'])):
             save(self.run / 'meta.json', dict(self.meta, **identity))
-            self.assertEqual(self.cli(rc=1), [
-                'end: exit_code=unknown status=failed reason=worker disappeared before writing exit_code'])
+            (self.run / 'exit_code').unlink(missing_ok=True)
+            self.assertEqual(self.cli(), [
+                'end: exit_code=1 status=failed reason=worker disappeared before writing exit_code'])
 
     def test_zombie_without_exit_code(self):
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
         self.addCleanup(child.wait, timeout=5)
         wait_until_zombie(child.pid)
         save(self.run / 'meta.json', dict(self.meta, pid=child.pid))
-        self.assertIn('worker disappeared', self.cli(rc=1)[-1])
+        self.events(event('item/completed', turnId='turn',
+                          item=dict(type='agentMessage', phase='final_answer', text='delivered answer')))
+        self.assertIn('worker disappeared', self.cli()[-1])
+        self.assertEqual((self.run / 'result.md').read_text(), 'delivered answer')
 
     def test_malformed_record_and_unfinished_final_line(self):
         path = self.run / 'events.jsonl'

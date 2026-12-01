@@ -24,6 +24,23 @@ def load(path):
     return json.loads(path.read_text())
 
 
+def jsonl_records(path, skip=(), *, methods=()):
+    try:
+        stream = path.open('rb')
+    except FileNotFoundError:
+        return
+    with stream:
+        for raw in stream:
+            if not raw.endswith(b'\n') or raw.startswith(skip) or (methods and not any(m in raw for m in methods)):
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
 def _darwin_libc():
     import ctypes
     return ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)

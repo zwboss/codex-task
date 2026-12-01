@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from task_io import atomic, load, locked, save
+from task_io import load, locked, save
 
 
 def setting(name, default, minimum, maximum):
@@ -384,6 +384,8 @@ class ServiceState:
 
 
 def finished(run):
+    from task_results import publish_failure
+
     result = os.environ.get('SERVICE_RESULT')
     if not run.is_dir() or (result == 'success' and (run / 'exit_code').exists()):
         return
@@ -406,11 +408,8 @@ def finished(run):
     if result == 'oom-kill' and events.get('oom_kill') and events.get('oom') and events.get('max'):
         reason = f'worker killed at memory limit ({resources["memory_mib_requested"]} MiB)'
     with locked(run):
-        meta.update(status='failed', reason=reason, ended_unix=time.time())
-        save(run / 'meta.json', meta)
-        if not (run / 'result.md').exists():
-            atomic(run / 'result.md', '')
-        atomic(run / 'exit_code', '1\n')
+        if result != 'success' or not (run / 'exit_code').exists():
+            publish_failure(run, meta, reason)
 
 
 if __name__ == '__main__':

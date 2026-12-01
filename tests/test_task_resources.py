@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import conftest  # noqa: F401
 from task_io import process_cmdline, process_state
-from task_resources import MemoryPressure, cpu_properties, mask_paths, observe, usage
+from task_resources import MemoryPressure, cpu_properties, finished, mask_paths, observe, usage
+from task_results import recover_run
 
 
 
@@ -34,6 +35,39 @@ class ResourceTests(unittest.TestCase):
         self.base = Path(temp.name).resolve()
         self.unit = self.base / 'example.service'
         self.unit.mkdir()
+
+    def test_oom_finalizer_recovers_only_the_runs_delivered_answer(self):
+        run = self.base / 'run'
+        run.mkdir()
+        meta = dict(status='running', session_id='review-session', first_turn_id='first',
+                    resources=dict(mode='systemd', unit=self.unit.name, memory_mib_requested=64))
+        (run / 'meta.json').write_text(json.dumps(meta))
+        (run / 'result.md').write_text(' \n\t')
+
+        def message(turn, text, *, session='review-session', phase='final_answer'):
+            return dict(method='item/completed', params=dict(threadId=session, turnId=turn,
+                        item=dict(type='agentMessage', phase=phase, text=text)))
+
+        events = [
+            message('previous-run', 'old conclusion'),
+            message('first', 'delivered conclusion'),
+            message('second', 'only progress', phase='commentary'),
+            message('second', 'unfinished progress', phase=None),
+            message('second', 'another session', session='other-session'),
+        ]
+        (run / 'events.jsonl').write_text(''.join(json.dumps(event) + '\n' for event in events) + '{"method"')
+        with patch('task_watch.worker_gone', return_value=True), patch('task_results.shutil.which', return_value='systemctl'), \
+                patch('task_results.subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'deactivating\n')):
+            self.assertEqual(recover_run(run, meta), meta)
+            self.assertFalse((run / 'exit_code').exists())
+
+        (self.unit / 'memory.events').write_text('oom 1\noom_kill 1\nmax 1\n')
+        with patch.dict(os.environ, SERVICE_RESULT='oom-kill'), patch('task_resources.unit_directory', return_value=self.unit):
+            finished(run)
+        self.assertEqual((run / 'result.md').read_text(), 'delivered conclusion')
+        self.assertEqual((run / 'exit_code').read_text().strip(), '1')
+        terminal = json.loads((run / 'meta.json').read_text())
+        self.assertEqual((terminal['status'], terminal['reason']), ('failed', 'worker killed at memory limit (64 MiB)'))
 
     def test_configured_mask_uses_effective_ssh_config_and_globs(self):
         ssh = self.base / '.ssh'

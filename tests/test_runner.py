@@ -198,6 +198,22 @@ class RunnerTests(Harness):
         self.assertEqual(methods.count('thread/resume'), 1)
         self.assertEqual(methods.count('turn/start'), 4)
 
+    def test_queued_failure_keeps_the_earlier_final_answer(self):
+        run = self.start('first conclusion')
+        self.cli('send', run, '--queue', 'fail with blank result')
+        (self.work / 'release').touch()
+        self.assertEqual(self.wait(run, 1), 'first conclusion')
+        replay = self.cli('watch', run, '--from-start')
+        self.assertIn('turn: completed turn-1', replay)
+        self.assertIn('turn: failed turn-2', replay)
+        self.assertIn('status=failed', replay)
+
+    def test_app_server_nonzero_exit_keeps_the_final_answer(self):
+        run = self.start('instant exit after result')
+        self.assertEqual(self.wait(run, 1), 'instant exit after result')
+        meta = json.loads((run / 'meta.json').read_text())
+        self.assertEqual((meta['status'], meta['reason']), ('failed', 'app-server exited with code 7'))
+
     def test_send_watch_active_captures_early_events(self):
         from task_watch import open_stream
         for cursor in (None, 'new', 'existing'):

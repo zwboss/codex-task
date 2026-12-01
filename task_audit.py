@@ -1,6 +1,5 @@
 """Workspace snapshots and evidence used by both report and audit."""
 import hashlib
-import json
 import os
 import shutil
 import stat
@@ -9,7 +8,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from task_io import load
+from task_io import jsonl_records, load
 from task_shell import SENSITIVE, analyze, location, strongest
 
 
@@ -341,16 +340,8 @@ PROGRESS_SKIP = tuple(p for p in SKIP_DELTA if b'agentMessage' not in p)
 def records(path, skip=SKIP_DELTA):
     """Event records; Gemini's neutral task/* events are read in the same shape as Codex's."""
     from task_engines import view
-    if path.exists():
-        with path.open('rb') as stream:
-            for raw in stream:
-                if raw.endswith(b'\n') and not raw.startswith(skip):
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        yield view(obj)
+    for obj in jsonl_records(path, skip):
+        yield view(obj)
 
 
 def target_receipts(output):
@@ -430,16 +421,25 @@ def summarize(run, meta):
         periods.setdefault(key, [seq, float('inf')])
         if method == 'item/completed':
             periods[key][1] = seq
+        command_has_nul = False
         if key in pending and method == 'item/completed':
             first, _ = pending[key]
+            command_has_nul = first.get('command_has_nul', False)
             item = {**first, **item}
+        if item['type'] == 'commandExecution':
+            command_has_nul = command_has_nul or any(
+                isinstance(action, dict) and isinstance(action.get('command'), str) and '\0' in action['command']
+                for action in item.get('commandActions') or ())
         output = item.get('aggregatedOutput')
         if isinstance(output, str) and output and (
                 'as unit: ' in output or '== resources' in output
                 or 'git' in item.get('command', '') and ']' in output):
             item['target_receipts'] = target_receipts(output)
-        fields = ('type', 'id', 'cwd', 'command', 'startedAtMs', 'completedAtMs', 'exitCode', 'changes', 'status', 'target_receipts')
+        fields = ('type', 'id', 'cwd', 'command', 'startedAtMs', 'completedAtMs', 'exitCode', 'changes', 'status',
+                  'target_receipts')
         item = {field: item[field] for field in fields if field in item}
+        if command_has_nul:
+            item['command_has_nul'] = True
         if item['type'] == 'fileChange':
             item['changes'] = [{k: c[k] for k in ('path', 'kind') if k in c} for c in item.get('changes', [])]
         pending[key] = item, (p.get('threadId'), method, obj.get('_recorded_unix'))
@@ -484,7 +484,8 @@ def summarize(run, meta):
             cmd = item.get('command', '')
             successful = method == 'item/completed' and item.get('exitCode') == 0
             findings = analyze(cmd, cwd, root, sources, write_paths=shell_paths if successful else None, read_logs=read_logs,
-                               confirmed_paths=confirmed_paths if successful else None)
+                               confirmed_paths=confirmed_paths if successful else None,
+                               command_has_nul=item.get('command_has_nul', False))
             if overlaps or item.get('exitCode') != 0:
                 sources.forget(None)
         # Match recorded output by thread, path and execution order. Keep the source

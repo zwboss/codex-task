@@ -201,6 +201,10 @@ class Driver:
                                 parameters=json.dumps(params, ensure_ascii=False)[:500], **item)
         elif kind == 'result':
             self.result = e
+            answer = e.get('result')
+            if e.get('subtype') == 'success' and not e.get('is_error') and isinstance(answer, str) and answer.strip():
+                self.last = answer
+                self.record('task/final_answer', turn_id='1', text=answer)
 
     def finish(self):
         code = self.proc.wait()
@@ -215,7 +219,7 @@ class Driver:
                 self.reason = f'TIMEOUT: no result after {int(TIMEOUT_SECONDS)} s'
             self.record('task/turn_completed', turn_id='1', status='interrupted', error=self.killed)
         elif code == 0 and r.get('subtype') == 'success' and not r.get('is_error') and answer.strip():
-            self.last, self.status, self.reason = answer, 'completed', 'completed'
+            self.status = self.reason = 'completed'
             self.record('task/turn_completed', turn_id='1', status='completed')
         else:
             err = self.stderr_path.read_text(errors='replace')[-1500:] if self.stderr_path.exists() else ''
@@ -227,7 +231,8 @@ class Driver:
                            + ('' if answer.strip() else ', empty answer') + (f': {err.strip()[-300:]}' if err.strip() else ''))
             self.record('task/turn_completed', turn_id='1', status='failed', error=self.reason)
         usage = r.get('usage') or {}
-        self.state('idle', session_id=self.session, num_turns=r.get('num_turns'), total_cost_usd=r.get('total_cost_usd'),
+        self.state('idle', session_id=self.session, cli_exit_code=code, num_turns=r.get('num_turns'),
+                   total_cost_usd=r.get('total_cost_usd'),
                    usage={k: v for k, v in usage.items() if isinstance(v, (int, float))})
 
     def kill(self, why):

@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from collections import deque
+from string import ascii_letters, digits
 
 from task_policy import load as _load_policy
 
@@ -27,8 +28,44 @@ READ_SIMPLE = set(
     'cat head tail ls pwd wc du df id uname whoami uptime stat readlink realpath sha256sum md5sum true false test [ [[ : echo printf cut grep egrep fgrep tr basename dirname which diff cmp ps sleep break continue exit done fi for while until'.split()
 )
 GIT_WRITE = set(
-    'commit push reset checkout switch stash tag add rm mv restore init clone clean update-ref cherry-pick merge rebase apply am fetch pull'.split()
+    'commit push reset checkout switch add rm mv restore init clone clean update-ref cherry-pick merge rebase apply am fetch pull'.split()
 )
+REF_FILTERS = {'--contains', '--no-contains', '--merged', '--no-merged'}
+REF_DISPLAY_FLAGS = {'--no-color', '--no-column', '--ignore-case', '--no-ignore-case',
+                     '--omit-empty', '--no-omit-empty', '--no-sort'}
+REF_DISPLAY_OPTIONS = {'--color', '--column'}
+REF_VALUE_OPTIONS = {'--format', '--sort', '--points-at'}
+REF_WRITES = {
+    'branch': {'--delete', '--move', '--copy', '--force', '--set-upstream-to', '--unset-upstream',
+               '--edit-description', '--track', '--no-track', '--create-reflog', '--recurse-submodules'},
+    'tag': {'--delete', '--force', '--annotate', '--message', '--file', '--edit', '--sign',
+            '--local-user', '--cleanup', '--create-reflog', '--trailer'},
+}
+GIT_ACTIONS = {
+    'remote': ({'', 'show', 'get-url'}, {'add', 'rename', 'remove', 'rm', 'set-head', 'prune', 'update',
+                                         'set-branches', 'set-url'}),
+    'worktree': ({'list'}, {'add', 'lock', 'move', 'prune', 'remove', 'repair', 'unlock'}),
+}
+CONFIG_SCOPES = {'--global', '--system', '--local', '--worktree'}
+CONFIG_READS = {
+    '--get': (1, 2), '--get-all': (1, 2), '--get-regexp': (1, 2), '--get-urlmatch': (2, 2),
+    '--get-color': (1, 2), '--get-colorbool': (1, 2), '--list': (0, 0),
+    'get': (1, 1), 'list': (0, 0),
+}
+CONFIG_WRITES = {'--add', '--replace-all', '--unset', '--unset-all', '--remove-section', '--rename-section',
+                 '--edit', 'set', 'unset', 'edit', 'remove-section', 'rename-section'}
+CONFIG_SHORT_ACTIONS = {'l': '--list', 'e': '--edit'}
+CONFIG_FLAGS = CONFIG_SCOPES | {
+    '--null', '--no-null', '--name-only', '--no-name-only', '--show-origin', '--no-show-origin',
+    '--show-scope', '--no-show-scope', '--show-names', '--no-show-names', '--includes', '--no-includes',
+    '--all', '--no-all', '--regexp', '--no-regexp', '--fixed-value', '--no-fixed-value',
+    '--bool', '--int', '--bool-or-int', '--bool-or-str', '--path', '--expiry-date', '--no-type',
+    '--no-default', '--no-value', '--no-url',
+}
+CONFIG_VALUES = {'-f', '--file', '--blob', '-t', '--type', '--default', '--value', '--url', '--comment'}
+CONFIG_SET_OPTIONS = {'--append', '--no-append', '--comment', '--no-comment'}
+CONFIG_KEY_CHARS = frozenset(ascii_letters + digits + '-')
+NUL_COMMAND = '<command included NUL byte>'  # App Server's display text for rejected commands.
 SENSITIVE = ('.ssh', '.claude', '.config', '.codex')
 MAX_PATH = 4096
 MAX_DEPTH = 6
@@ -321,6 +358,120 @@ def transient_unit(args, display):
     return detail + ('；slice ' + slice_name if slice_name else '') + ('；主机 ' + ', '.join(hosts) if hosts else '')
 
 
+def git_refs(verb, args):
+    """Recognize branch and tag queries, including the options that imply listing."""
+    branch = verb == 'branch'
+    display_flags = REF_DISPLAY_FLAGS | (
+        {'--all', '--remotes', '--verbose', '--no-verbose', '--quiet', '--no-quiet', '--show-current', '--no-abbrev'}
+        if branch else set()
+    )
+    display_options = REF_DISPLAY_OPTIONS | ({'--abbrev'} if branch else set())
+    short_reads = 'aqrvi' if branch else 'i'
+    short_writes = 'dDmMcCftu' if branch else 'dafmsuFe'
+    listing = filtered = operands = unknown = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == '--':
+            operands |= i < len(args)
+            break
+        if arg.startswith('--'):
+            key, equals, _ = arg.partition('=')
+            if key in REF_WRITES[verb]:
+                return 'write'
+            if key in ('--list', '--no-list') and not equals:
+                listing = key == '--list'
+            elif key in REF_FILTERS:
+                filtered = True
+                if not equals and i < len(args) and not args[i].startswith('-'):
+                    i += 1
+            elif key in REF_VALUE_OPTIONS:
+                filtered |= key == '--points-at'
+                if not equals:
+                    if i == len(args):
+                        return 'unknown'
+                    i += 1
+            elif key not in display_options and (equals or key not in display_flags):
+                unknown = True
+        elif arg.startswith('-') and arg != '-':
+            for pos, flag in enumerate(arg[1:], 2):
+                if flag in short_writes:
+                    return 'write'
+                if flag == 'l':
+                    listing = True
+                elif not branch and flag == 'n':
+                    filtered = True
+                    unknown |= bool(arg[pos:] and not arg[pos:].isdigit())
+                    break
+                elif flag not in short_reads:
+                    unknown = True
+        else:
+            operands = True
+    if unknown:
+        return 'unknown'
+    return 'write' if operands and not (listing or filtered) else 'read'
+
+
+def git_config(args):
+    """Return the effect, source scopes, optional config file, and operands."""
+    actions, scopes, operands = set(), set(), []
+    config_file = None
+    i = 0
+    if args and not args[0].startswith('-') and (args[0] in CONFIG_READS or args[0] in CONFIG_WRITES):
+        actions.add(args[0])
+        i = 1
+    unknown = False
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == '--':
+            operands.extend(args[i:])
+            break
+        if not arg.startswith('-') or arg == '-':
+            operands.append(arg)
+            continue
+        if all(flag in 'lez' for flag in arg[1:]):
+            actions.update(CONFIG_SHORT_ACTIONS[flag] for flag in arg[1:] if flag in CONFIG_SHORT_ACTIONS)
+            continue
+        key, equals, value = arg.partition('=')
+        if arg.startswith(('-f', '-t')) and len(arg) > 2:
+            key, equals, value = arg[:2], '=', arg[2:]
+        if key in CONFIG_SET_OPTIONS and 'set' not in actions:
+            unknown = True
+            continue
+        if key in CONFIG_VALUES:
+            if not equals:
+                if i == len(args) or (args[i].startswith('-') and args[i] != '-'):
+                    unknown = True
+                    continue
+                value = args[i]
+                i += 1
+            if key in ('-f', '--file'):
+                config_file = value
+        elif not equals and (key in CONFIG_FLAGS or key in CONFIG_SET_OPTIONS):
+            if key in CONFIG_SCOPES:
+                scopes.add(key)
+        elif not equals and (key in CONFIG_READS or key in CONFIG_WRITES):
+            actions.add(key)
+        else:
+            unknown = True
+    effect = 'unknown'
+    if not unknown:
+        if actions & CONFIG_WRITES:
+            effect = 'write'
+        elif len(actions) == 1:
+            minimum, maximum = CONFIG_READS[next(iter(actions))]
+            if minimum <= len(operands) <= maximum:
+                effect = 'read'
+        elif not actions and operands:
+            section, dot, _ = operands[0].partition('.')
+            name = operands[0].rpartition('.')[2]
+            if dot and section and name[:1].isalpha() and CONFIG_KEY_CHARS.issuperset(section + name):
+                effect = 'read' if len(operands) == 1 else 'write'
+    return effect, scopes, config_file, operands
+
+
 def git(args, cwd, variables, remote, root, hit, strict=False):
     scope = remote or 'local-other'
     j = 0
@@ -344,67 +495,60 @@ def git(args, cwd, variables, remote, root, hit, strict=False):
     tail = args[j + 1 :]
     target = remote or location(directory, root)
     label = 'git ' + verb
-    config_file = None
     if verb == 'checkout' and '--' in tail:
         label += ' paths'
     if verb == 'config':
-        operands = []
-        opts = set()
-        n = 0
-        while n < len(tail):
-            opt = tail[n]
-            n += 1
-            if opt in ('-f', '--file') or opt.startswith('--file='):
-                val = opt[7:] if opt.startswith('--file=') else (tail[n] if n < len(tail) else '')
-                n += opt in ('-f', '--file')
-                target = remote or location(literal(val, directory, variables), root)
-                config_file = literal(val, directory, variables) or UNRESOLVED
-            elif opt.startswith('-'):
-                opts.add(opt)
-            else:
-                operands.append(opt)
-        if opts & {'--global', '--system'}:
+        effect, scopes, config_file, operands = git_config(tail)
+        if config_file is not None:
+            path = literal(config_file, directory, variables)
+            target = remote or location(path, root)
+            config_file = path or UNRESOLVED
+        if scopes & {'--global', '--system'}:
             target = scope
-        reads = {'--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l'}
-        writes = {
-            '--add',
-            '--replace-all',
-            '--unset',
-            '--unset-all',
-            '--remove-section',
-            '--rename-section',
-            '-e',
-            '--edit',
-        }
-        if opts & writes or operands[:1] in (['set'], ['unset'], ['edit'], ['remove-section'], ['rename-section']):
-            effect = 'write'
-        elif opts & reads or operands[:1] in (['list'], ['get']) or len(operands) == 1 and '.' in operands[0]:
-            effect = 'read'
-        else:
-            effect = 'write' if len(operands) >= 2 else 'unknown'
-    elif verb == 'branch' and tail:
-        query = {'--show-current','--list','-l','-a','--all','-r','--remotes','-v','-vv'}
-        if all(a in query for a in tail) or tail[0] in ('--list','-l'):
+    elif verb in ('branch', 'tag'):
+        effect = git_refs(verb, tail)
+        if verb == 'branch' and effect == 'read':
+            if not ((remote or strict) and '-c' in args[:j]):
+                return
+            effect = 'unknown'
+    elif verb in GIT_ACTIONS:
+        reads, writes = GIT_ACTIONS[verb]
+        start = 0
+        if verb == 'remote':
+            while start < len(tail) and tail[start] in ('-v', '-vv', '--verbose', '--no-verbose'):
+                start += 1
+        action = tail[start] if start < len(tail) else ''
+        effect = 'read' if action in reads else 'write' if action in writes else 'unknown'
+        if effect == 'read':
             return
-        effect = 'write' if not tail[0].startswith('-') or any(a in ('-d','-D','-m','-M','-c','-C','--delete','--move','--copy','-f','--force') for a in tail) else 'unknown'
+    elif verb == 'stash':
+        effect = 'write'
+        if tail[:1] in (['show'], ['list']):
+            effect = 'read'
+            writes_output = False
+            for index, arg in enumerate(tail[1:], 1):
+                key, equals, value = arg.partition('=')
+                if key == '--output':
+                    if not equals:
+                        value = tail[index + 1] if index + 1 < len(tail) else ''
+                    output = literal(value, directory, variables)
+                    output_target = remote or location(output, root)
+                    hit(label, 'unknown' if output_target == 'unknown' else 'write', output_target, key,
+                        detail=output or UNRESOLVED)
+                    writes_output = True
+                if key in ('--ext-diff', '--textconv', '--exec'):
+                    effect = 'unknown'
+            if writes_output and effect == 'read':
+                return
     elif verb in GIT_WRITE:
-        read = (
-            verb == 'stash'
-            and tail[:1] in (['show'], ['list'])
-            or verb == 'tag'
-            and (not tail or tail[0] in ('-l', '--list'))
-            and not any(a in tail for a in ('-d', '--delete', '-f', '--force'))
-        )
-        effect = 'read' if read else 'write'
+        effect = 'write'
         if verb in ('clone', 'init') and tail and not tail[-1].startswith('-'):
             target = remote or location(literal(tail[-1], directory, variables), root)
     elif any(c in verb for c in '$*`'):
         hit('git', 'unknown', remote or 'unknown', 'dynamic Git action')
         return
     elif (remote or strict) and (
-        verb not in ('status', 'rev-parse', 'log', 'show', 'diff', 'ls-files', 'ls-tree', 'describe', 'branch')
-        or verb == 'branch'
-        and tail not in (['--show-current'], ['-a'], [])
+        verb not in ('status', 'rev-parse', 'log', 'show', 'diff', 'ls-files', 'ls-tree', 'describe')
         or any(a.startswith(('--output', '--ext-diff', '--exec', '--textconv')) for a in args)
         or '-c' in args
     ):
@@ -423,11 +567,11 @@ def git(args, cwd, variables, remote, root, hit, strict=False):
         repo = ', '.join(literal(v, directory, variables) or UNRESOLVED for v in overrides)
     detail = '仓库 ' + (repo or UNRESOLVED)
     if verb == 'config':
-        config_scope = config_file or ' '.join(sorted(opts & {'--global', '--system', '--local', '--worktree'}))
-        keys = operands[1:] if operands[:1] in (['set'], ['get'], ['unset']) else operands
-        detail += '；配置 ' + ' '.join(filter(None, [config_scope, keys[0] if keys else UNRESOLVED]))
+        config_scope = config_file or ' '.join(sorted(scopes))
+        detail += '；配置 ' + ' '.join(filter(None, [config_scope, operands[0] if operands else UNRESOLVED]))
     elif verb in ('branch', 'checkout', 'switch', 'merge', 'rebase', 'reset', 'cherry-pick', 'tag',
-                  'push', 'pull', 'update-ref', 'stash', 'init', 'clone', 'add', 'rm', 'mv', 'restore'):
+                  'push', 'pull', 'update-ref', 'stash', 'init', 'clone', 'add', 'rm', 'mv', 'restore',
+                  'remote', 'worktree'):
         refs = []
         skip = False
         for arg in tail:
@@ -546,7 +690,8 @@ def stdin_text(source):
     return source() if callable(source) else source
 
 
-def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=None, confirmed_paths=None):
+def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=None, confirmed_paths=None,
+            command_has_nul=False):
     from task_sources import Sources
 
     sources = sources if sources is not None else Sources()
@@ -568,6 +713,12 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
         scope = remote or 'local-other'
         if depth > MAX_DEPTH:
             return add('shell', 'unknown', remote or 'unknown', 'nesting limit')
+        nul_evidence = depth == 0 and command_has_nul
+        if '\0' in script or (nul_evidence and script == NUL_COMMAND):
+            if not remote:
+                sources.forget(None)
+            reason = '命令含 NUL 字节，无法解析写入目标' if nul_evidence else 'invalid shell text'
+            return add('shell syntax', 'unknown', remote or 'unknown', reason)
         variables = {'HOME': '$' if remote else home, 'PWD': cwd or '$'}
         expressions = {}
         outcomes = set()
