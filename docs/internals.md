@@ -101,6 +101,12 @@ worker 在退出前读取自己单元的 memory.peak、memory.swap.peak、pids.p
 
 worker 与 app-server 使用同一份环境白名单。systemd 从匿名凭据文件读取后用该环境执行 worker；fallback 在创建子进程时使用同一规则。保留用户、PATH、临时目录、标准语言区域、时区、XDG 路径、D-Bus、SSH agent、WSL 互操作和显示、HTTP(S)/ALL/NO 代理（大小写）、CA 证书配置，以及 CODEX_HOME、CODEX_SQLITE_HOME、OPENAI_API_KEY、OPENAI_BASE_URL 和本工具的运行与资源设置。完整键名见 task_resources.py 的 WORKER_ENV。Claude 会话、调用方线程 ID、GitHub/Anthropic 等调用方令牌及未列出的变量均剔除。调用方与用户 manager 各自的环境不变。
 
+### 后台浏览器
+
+独立 worker 没有 Codex Desktop App 宿主，所以启动 `app-server` 时会用进程级 `-c` 关闭 `unified-computer-use`、`browser`、`chrome`、`computer-use` 桌面插件，以及 `node_repl` MCP 服务。`start --browser chrome` 会再启用预先登记的 `playwright-extension` MCP 服务，通过 Playwright Chrome 扩展连接本机 Chrome。
+
+`meta.json` 保存 `browser` 和实际的 `cmd`，启动 JSON 也会返回 `browser`。对已结束的运行执行 `send` 时，子运行继承原模式。旧记录缺少 `browser` 时按 `none` 启动。
+
 ### worker 的敏感路径屏蔽
 
 默认屏蔽 `~/.claude/.credentials.json`；策略文件的 `masked_paths` 追加路径（支持 `~/` 和 glob），`masked_ssh_identities_of` 列出的主机会用 OpenSSH 解析其生效的 IdentityFile 一并屏蔽。每次启动只枚举现存路径。agent 定义目录和 Codex 状态目录仍可用。

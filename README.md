@@ -64,6 +64,8 @@ codex-task sweep --apply             # 回收失联运行，归档已结束的�
 - 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改（Gemini 的默认模型见 `codex-task engines`）。
 - Gemini 只读、不能分叉、运行中不能插话（用 `--queue` 或 `--interrupt`）；Claude 只做 `--role review --readonly`，每轮都是全新会话，不能续接、插话或分叉；做不到的事明确拒绝（`UNSUPPORTED`，退出码 2），没装它的 CLI 报 `ENGINE_NOT_FOUND`（退出码 3），都不影响 Codex。
 
+后台任务需要操作 Chrome 时，可在 `start` 加 `--browser chrome`。该选项会为本次运行启用已在 `~/.codex/config.toml` 登记的 `playwright-extension` MCP 服务，通过 Playwright Chrome 扩展免弹窗连接本机日常 Chrome。`--browser` 默认为 `none`。用 `send` 续跑已结束的运行时会继承原运行的浏览器模式。
+
 其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，各引擎的能力差别、Gemini 和 Claude 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
 
 ## 用 Gemini 后台改代码

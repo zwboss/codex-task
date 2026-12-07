@@ -330,7 +330,7 @@ def start_run(a, *, prepare=None):
         return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
                       writable=writable, fork=fork, engine=engine, binary=binary, required_model=bound or None,
-                      deep_research=a.deep_research)
+                      deep_research=a.deep_research, browser=a.browser)
 
 
 def sandbox_settings(policy, writable, engine='codex'):
@@ -344,7 +344,7 @@ def sandbox_settings(policy, writable, engine='codex'):
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
            task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None,
-           deep_research=False):
+           deep_research=False, browser='none'):
     import hashlib
     import subprocess
     import uuid
@@ -372,10 +372,18 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                 parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
-                started_unix=time.time(), git=bool(root), status='starting')
+                started_unix=time.time(), git=bool(root), browser=browser, status='starting')
     meta.update(notification_fields(policy, os.environ))
     if engine == 'codex':
-        meta.update(cmd=[binary or CODEX, 'app-server', '--listen', 'stdio://'], **sandbox_settings(policy, writable))
+        cmd = [binary or CODEX, 'app-server', '--listen', 'stdio://',
+               '-c', 'plugins.unified-computer-use@openai-bundled.enabled=false',
+               '-c', 'plugins.browser@openai-bundled.enabled=false',
+               '-c', 'plugins.chrome@openai-bundled.enabled=false',
+               '-c', 'plugins.computer-use@openai-bundled.enabled=false',
+               '-c', 'mcp_servers.node_repl.enabled=false']
+        if browser == 'chrome':
+            cmd.extend(['-c', 'mcp_servers.playwright-extension.enabled=true'])
+        meta.update(cmd=cmd, **sandbox_settings(policy, writable))
     elif engine == 'claude':
         from task_claude import PERMISSION_MODE, TOOLS
         meta.update(engine=engine, cmd=[binary], sandbox=f"tools={','.join(TOOLS)};permission={PERMISSION_MODE};new-session")
@@ -430,14 +438,14 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
             print(json.dumps(dict(run=str(run), started=True, session_id=meta['session_id'],
                                   model=meta['reported_model'], effort=meta['reported_reasoning_effort'],
                                   sandbox=meta['reported_sandbox'], parent_run=parent, label=label,
-                                  readonly=readonly, prompt_sha256=meta['prompt_sha256'],
+                                  readonly=readonly, browser=browser, prompt_sha256=meta['prompt_sha256'],
                                   first_user_message_sha256=meta.get('first_user_message_sha256'))), flush=True)
             return run
         if (run / 'exit_code').exists() or (proc.poll() is not None if proc else service.gone(meta)):
             meta = run_meta(run)
             with log.open('rb') as f:
                 f.seek(max(0, log.stat().st_size - 2000))
-                print(json.dumps(dict(run=str(run), started=False, reason=meta.get('reason'),
+                print(json.dumps(dict(run=str(run), started=False, reason=meta.get('reason'), browser=browser,
                                       prompt_sha256=meta.get('prompt_sha256'),
                                       first_user_message_sha256=meta.get('first_user_message_sha256'),
                                       stale_writers=meta.get('stale_writers', []), log_tail=f.read().decode(errors='replace'))), flush=True)
@@ -534,7 +542,8 @@ def control(a, *, prepare=None):
         from task_engines import require
         from task_lifecycle import plan_send, task_lock
         same = dict(prepare=prepare, writable=meta.get('writable_roots', ()), engine=engine,
-                    binary=require(engine, CODEX, RUNS), deep_research=meta.get('deep_research', False))
+                    binary=require(engine, CODEX, RUNS), deep_research=meta.get('deep_research', False),
+                    browser=meta.get('browser', 'none'))
         if engine == 'gemini-app':
             same['allow_concurrent'] = meta.get('allow_concurrent', False)
         if not meta.get('task'):
@@ -915,6 +924,8 @@ def main(argv=None):
                             'own task history')
         s.add_argument('--model', help=f'default: {DEFAULT_MODEL} on codex, the engine default on gemini and claude')
         s.add_argument('--effort', help=f'default: {DEFAULT_EFFORT} on codex; on gemini and claude only passed when given')
+        s.add_argument('--browser', choices=('none', 'chrome'), default='none',
+                       help='enable Playwright Chrome extension MCP for this background run (default: none)')
         s.add_argument('--label', help='searchable task label, inherited by send continuations')
         s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
         s.add_argument('--add-dir', action='append', metavar='DIR',

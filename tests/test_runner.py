@@ -64,6 +64,60 @@ class Harness(unittest.TestCase):
         return [json.loads(line) for line in (self.work / 'wire').read_text().splitlines()]
 
 
+class BrowserTests(Harness):
+    def start_with_browser(self, *flags):
+        file = self.base / 'prompt'
+        file.write_text('instant browser test')
+        return json.loads(self.cli('start', '--cwd', self.work, '--prompt-file', file, *flags))
+
+    def assert_browser(self, receipt, browser):
+        self.assertTrue(receipt['started'])
+        self.assertEqual(receipt['browser'], browser)
+        run = Path(receipt['run'])
+        self.wait(run)
+        meta = json.loads((run / 'meta.json').read_text())
+        self.assertEqual(meta['browser'], browser)
+        overrides = [value for flag, value in zip(meta['cmd'], meta['cmd'][1:]) if flag == '-c']
+        for setting in (
+            'plugins.unified-computer-use@openai-bundled.enabled=false',
+            'plugins.browser@openai-bundled.enabled=false',
+            'plugins.chrome@openai-bundled.enabled=false',
+            'plugins.computer-use@openai-bundled.enabled=false',
+            'mcp_servers.node_repl.enabled=false',
+        ):
+            self.assertIn(setting, overrides)
+        self.assertEqual('mcp_servers.playwright-extension.enabled=true' in overrides, browser == 'chrome')
+
+    def test_start_defaults_to_no_browser(self):
+        self.assert_browser(self.start_with_browser(), 'none')
+
+    def test_start_enables_chrome_devtools(self):
+        self.assert_browser(self.start_with_browser('--browser', 'chrome'), 'chrome')
+
+    def test_send_inherits_chrome_from_finished_run(self):
+        parent = self.start_with_browser('--browser', 'chrome')
+        self.wait(Path(parent['run']))
+        child = json.loads(self.cli('send', parent['run'], 'instant resumed'))
+        self.assertEqual(child['session_id'], parent['session_id'])
+        self.assert_browser(child, 'chrome')
+
+    def test_send_defaults_to_no_browser_for_legacy_run(self):
+        for has_task in (True, False):
+            with self.subTest(has_task=has_task):
+                parent = self.start_with_browser()
+                run = Path(parent['run'])
+                self.wait(run)
+                meta_path = run / 'meta.json'
+                meta = json.loads(meta_path.read_text())
+                del meta['browser']
+                if not has_task:
+                    del meta['task']
+                meta_path.write_text(json.dumps(meta))
+                child = json.loads(self.cli('send', run, 'instant resumed'))
+                self.assertEqual(child['session_id'], parent['session_id'])
+                self.assert_browser(child, 'none')
+
+
 class RunnerTests(Harness):
     def test_manager_unavailable_and_invalid_limit(self):
         self.env.update(DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/codex-task-test-bus',
