@@ -7,6 +7,7 @@ from pathlib import Path
 import conftest  # noqa: F401
 from task_io import save
 from task_lifecycle import handoff
+from task_report import review_groups
 from task_results import brief_text, read_brief, write_brief
 from test_runner import Harness
 
@@ -96,6 +97,81 @@ class ReportTests(Harness):
                             command='cp file /etc/example-' + str(i) + ' #' + '审' * 180)
                 print(json.dumps(dict(method='item/completed', params=dict(item=item))), file=events)
         return run
+
+    def test_fallback_resources_and_expanded_exceptions(self):
+        run = self.history('完成')
+        meta = json.loads((run / 'meta.json').read_text())
+        mask = dict(status='degraded', mechanism='none', requested=['/example'], effective=[],
+                    detail='user manager unavailable')
+        usage = dict(memory_peak_bytes=None, cpu_seconds='unknown')
+        fallback = dict(mode='fallback', nice=10, cpu_policy='none', path_mask=mask, usage=usage,
+                        service_result='success', memory_events={'oom_kill': 0})
+        meta['resources'] = fallback
+        save(run / 'meta.json', meta)
+        report = self.cli('report', run)
+        self.assertEqual([line for line in report.splitlines() if 'resources' in line],
+                         ['resources=fallback nice=10 path_mask=degraded'])
+        for noise in ('cpu_policy=none', 'user manager unavailable', 'unverified /example', 'usage memory_peak_bytes'):
+            self.assertNotIn(noise, report)
+        full = self.cli('report', '--full', run)
+        self.assertEqual(json.JSONDecoder().raw_decode(full.split('== resources\n')[1])[0], fallback)
+
+        for update, evidence in (
+            (dict(mode='systemd'), 'systemd '),
+            (dict(service_result='oom-kill'), 'service_result=oom-kill'),
+            (dict(service_result='timeout'), 'service_result=timeout'),
+            (dict(memory_events={'oom_kill': 1}), 'oom_kill=1'),
+            (dict(memory_events={'high': 2}), 'high=2'),
+            (dict(cpu_limit_detail='cpu controller unavailable'), 'cpu controller unavailable'),
+            (dict(path_mask=dict(mask, effective=['/example'])), '  masked /example'),
+            (dict(usage={'memory_peak_bytes': 0}), 'memory_peak_bytes=0'),
+            (dict(usage={'cpu_usage_usec': 12}), 'cpu_usage_usec=12'),
+        ):
+            with self.subTest(update=update):
+                meta['resources'] = {**fallback, **update}
+                save(run / 'meta.json', meta)
+                report = self.cli('report', run)
+                for fragment in ('== resources\n', 'cpu_policy=none', 'usage memory_peak_bytes=', evidence):
+                    self.assertIn(fragment, report)
+
+    def test_local_refs_are_quiet_until_attention_or_remote_review_is_needed(self):
+        run = self.history('完成')
+        commands = [f'python script_{i}.py' for i in range(100)]
+        for extra, alert in (('', ''), ('cp file /etc/example', '#101 cp write'),
+                             ('ssh example.test tool', '#101 remote program unknown')):
+            with self.subTest(extra=extra):
+                with (run / 'events.jsonl').open('w') as events:
+                    for i, cmd in enumerate(commands + ([extra] if extra else [])):
+                        item = dict(type='commandExecution', id=str(i), exitCode=0, command=cmd)
+                        print(json.dumps(dict(method='item/completed', params=dict(item=item))), file=events)
+                report = self.cli('report', run)
+                header, body = report.split('\n', 1)
+                self.assertIn('本地未判定 100', header)
+                refs = '本地未判定  python ' + ','.join(f'#{i}' for i in range(1, 101))
+                if extra:
+                    self.assertIn(alert, body)
+                    self.assertIn(refs, body)
+                else:
+                    self.assertTrue(header.startswith('需关注 0 / 远端未判定 0 / '))
+                    self.assertNotIn('本地未判定', body)
+                    for output in (self.cli('audit', run), self.cli('report', '--full', run)):
+                        audit = json.JSONDecoder().raw_decode(output.split('== audit\n')[1])[0]
+                        self.assertEqual([c['command'] for c in audit['commands']], commands)
+                        self.assertIn(refs, review_groups(audit, True)[1])
+
+    def test_workspace_preview_precedes_audit_and_long_brief(self):
+        run = self.history('完成' * 10000, commands=150)
+        files = {f'change-{i}': {'status': '??'} for i in range(6)}
+        save(run / 'after.json', dict(files=files, head='no-git'))
+        report = self.cli('report', run)
+        lines = report.splitlines()
+        for field in ('status=done', 'exit_code=0', 'workspace_changes=6'):
+            self.assertIn(field, lines[1])
+        self.assertIn('verify=unrecorded', lines[2])
+        self.assertEqual(lines[3:8], [f'  change-{i}  [new]' for i in range(5)])
+        self.assertIn('+1 paths (audit)', lines[8])
+        self.assertIn('#1 cp write', report)
+        self.assertLessEqual(len(report.encode()), 8192)
 
     def test_budget_covers_entire_utf8_stdout_full_keeps_original(self):
         answer = '开头线索\n' + ('中间内容' * 4500) + '\n结尾线索'

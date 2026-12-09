@@ -125,7 +125,7 @@ def compact_snapshot_line(line):
     return clip_utf8(line, 221) + '…'
 
 
-def _review_rows(data, readonly, repository):
+def _review_rows(data, readonly, repository, *, summary_only=False):
     counts = [0] * len(TIERS)
     details = [[], []]
     local = defaultdict(list)
@@ -223,19 +223,66 @@ def _review_rows(data, readonly, repository):
     for label, items in zip(TIERS, details):
         if items:
             rows.extend([(label, 0, None), *items])
-    if local:
+    if local and (not summary_only or counts[0] or counts[1]):
         line = TIERS[2] + '  ' + '；'.join(f"{r} {','.join(refs)}" for r, refs in sorted(local.items()))
         rows.append((line, counts[2], None))
+    elif local:
+        # Keep parsing diagnostics even when local command numbers are hidden.
+        rows.extend((label, len(local[label]), None) for label in sorted(local) if label.startswith('shell syntax ('))
     if expected:
         rows.append((TIERS[3] + '  ' + ' '.join(f'{r}={v}' for r, v in sorted(expected.items())), counts[3], None))
     return counts, header, rows
+
+
+def resource_lines(r):
+    mask = r.get('path_mask') or {}
+    effective = mask.get('effective') or []
+    mask_status = mask.get('status', 'unrecorded')
+    used = r.get('usage') or {}
+    measured = {key: value for key, value in used.items() if type(value) in (int, float)}
+    events = {key: value for key, value in (r.get('memory_events') or {}).items()
+              if type(value) in (int, float) and value > 0}
+    result = r.get('service_result')
+    failed = result not in (None, '', 'success', 'unknown')
+    if (r.get('mode') == 'fallback' and not failed and not events and not effective
+            and not measured and not r.get('cpu_limit_detail')):
+        return [f"resources=fallback nice={r.get('nice', 'unknown')} path_mask={mask_status}"]
+
+    lines = [
+        '== resources',
+        f"{r.get('mode')} {r.get('unit') or ''} "
+        f"cpu={r.get('cpu_percent_requested')}% memory={r.get('memory_mib_requested')}MiB "
+        f"nice={r.get('nice')} affinity={r.get('affinity')} {r.get('detail','')}".rstrip(),
+        f"cpu_policy={r.get('cpu_policy','unrecorded')}",
+    ]
+    if r.get('cpu_limit_detail'):
+        lines.append(r['cpu_limit_detail'])
+    if failed:
+        lines.append(f'service_result={result}')
+    if events:
+        lines.append('memory_events ' + ' '.join(f'{key}={value}' for key, value in events.items()))
+    lines.append(f"path_mask={mask_status}" + (f" mechanism={mask['mechanism']}" if mask.get('mechanism') else ''))
+    if mask.get('detail'):
+        lines.append(mask['detail'])
+    values = []
+    metrics = ('memory_peak_bytes', 'swap_peak_bytes', 'pids_peak', 'cpu_seconds', 'average_cores')
+    for key in dict.fromkeys((*metrics, *measured)):
+        value = measured.get(key)
+        if isinstance(value, float):
+            value = round(value, 4)
+        values.append(f"{key}={value if value is not None else 'unknown'}")
+    lines.append('usage ' + ' '.join(values))
+    lines.extend('  masked ' + p for p in effective)
+    lines.extend('  unverified ' + p for p in mask.get('requested', []) if p not in effective)
+    return lines
 
 
 def summary(data, meta, before, after, run_status, code, children, run):
     changes = data['workspace_changes']
     commits = data.get('new_commits')
     tok = data['tokens']
-    _, review_header, rows = _review_rows(data, meta.get('readonly', False), meta.get('repo_key') or meta.get('cwd'))
+    _, review_header, rows = _review_rows(data, meta.get('readonly', False), meta.get('repo_key') or meta.get('cwd'),
+                                          summary_only=True)
     heads = data['git'].get('head', {})
     head = heads.get('after') or 'unknown'
     if heads.get('before') and heads['before'] != head:
@@ -244,27 +291,28 @@ def summary(data, meta, before, after, run_status, code, children, run):
     violation = data['readonly_violation']
     top = [
         review_header,
-        f"status={clip_utf8(str(run_status), 80)} exit_code={clip_utf8(str(code), 20)} elapsed_seconds={data.get('elapsed_seconds')} "
+        f"status={clip_utf8(str(run_status), 80)} exit_code={clip_utf8(str(code), 20)} "
+        f"workspace_changes={len(changes) if changes is not None else 'unknown'} elapsed_seconds={data.get('elapsed_seconds')} "
         f"turns={data['turns']} tokens(run/thread/last)={tok['run_total']}/{tok['thread_total']}/{tok['last_turn']} "
         f"readonly_violation={violation if violation is not None else 'unknown'} new_commits={revisions} head={clip_utf8(head, 180)}"
         + (' readonly=True' if meta.get('readonly') else ''),
-        *(['!!! 越界' if violation else data['readonly_verdict']] if meta.get('readonly') else []),
         *verification_lines(run),
-        mcp_line(data.get('mcp_calls', [])),
     ]
-    lines = []
-    if meta.get('reason') and meta['reason'] != 'completed':
-        lines.append(str(meta['reason']))
-    lines.append('workspace_changes=' + ('unknown' if changes is None else str(len(changes))))
     for path in (changes or [])[:5]:
         note = (
             'new'
             if path not in before['files']
             else 'reverted/removed' if path not in after['files'] else 'content changed'
         )
-        lines.append(f'  {path}  [{note}]')
+        top.append(f'  {clip_utf8(path, 720)}  [{note}]')
     if changes and len(changes) > 5:
-        lines.append(f'  +{len(changes)-5} paths (audit)')
+        top.append(f'  +{len(changes)-5} paths (audit)')
+    if meta.get('readonly'):
+        top.append('!!! 越界' if violation else data['readonly_verdict'])
+    top.append(mcp_line(data.get('mcp_calls', [])))
+    lines = list(data['limitations'])
+    if meta.get('reason') and meta['reason'] != 'completed':
+        lines.append(str(meta['reason']))
     if data['event_file_changes']:
         lines.append(f"event_file_changes={len(data['event_file_changes'])}")
     for key, pair in data['git'].items():
@@ -273,40 +321,21 @@ def summary(data, meta, before, after, run_status, code, children, run):
     if meta.get('parent_run'):
         lines.append('parent=' + meta['parent_run'])
     lines.extend('continued by: ' + child for child in children)
-    if meta.get('resources'):
-        r = meta['resources']
-        lines.extend(
-            [
-                '== resources',
-                f"{r.get('mode')} {r.get('unit') or ''} "
-                f"cpu={r.get('cpu_percent_requested')}% memory={r.get('memory_mib_requested')}MiB "
-                f"nice={r.get('nice')} affinity={r.get('affinity')} {r.get('detail','')}".rstrip(),
-            ]
-        )
-        lines.append(f"cpu_policy={r.get('cpu_policy','unrecorded')}")
-        mask = r.get('path_mask')
-        if mask:
-            lines.append(f"path_mask={mask['status']} mechanism={mask['mechanism']}")
-            if mask.get('detail'):
-                lines.append(mask['detail'])
-            lines.extend('  masked ' + p for p in mask['effective'])
-            lines.extend('  unverified ' + p for p in mask['requested'] if p not in mask['effective'])
-        else:
-            lines.append('path_mask=unrecorded')
-        used = r.get('usage') or {}
-        values = []
-        for key in ('memory_peak_bytes', 'swap_peak_bytes', 'pids_peak', 'cpu_seconds', 'average_cores'):
-            value = used.get(key)
-            if isinstance(value, float):
-                value = round(value, 4)
-            values.append(f"{key}={value if value is not None else 'unknown'}")
-        lines.append('usage ' + ' '.join(values))
-    lines = data['limitations'] + lines
     brief = read_brief(run)
     footer = f'详情见 `report --full` 和 `audit`。全文见 `result.md`（{run / "result.md"}）'
     title = f"== {clip_utf8(meta.get('engine') or 'codex', 64)} final message"
     fixed = '\n'.join([*top, '', title, '', footer, ''])
     remaining = max(0, REPORT_BYTES - len(fixed.encode('utf-8', errors='replace')))
+    resources = []
+    if meta.get('resources'):
+        for line in resource_lines(meta['resources']):
+            line = clip_utf8(line, 768)
+            size = len(line.encode()) + 1
+            # Leave room for a compact audit reference, the overflow notice and the brief.
+            if size > remaining - 384:
+                break
+            resources.append(line)
+            remaining -= size
     audit_available = remaining
     sized = []
     for line, count, compact in rows:
@@ -351,4 +380,4 @@ def summary(data, meta, before, after, run_status, code, children, run):
         if size <= available:
             detail.append(line)
             available -= size
-    return clip_utf8('\n'.join([*top, *detail, '', title, body, footer, '']), REPORT_BYTES)
+    return clip_utf8('\n'.join([*top, *detail, *resources, '', title, body, footer, '']), REPORT_BYTES)

@@ -164,7 +164,7 @@ class RunnerTests(Harness):
             self.assertIsNone(resources['affinity'])
             self.assertEqual(resources['cpu_policy'], 'none')
         self.assertGreaterEqual(resources['nice'], 12)
-        self.assertIn('user manager unavailable', self.cli('report', run))
+        self.assertIn('user manager unavailable', self.cli('report', '--full', run))
         self.env['CODEX_TASK_CPU_PERCENT'] = '0'
         failed = self.start(success=False)
         self.assertIn('CODEX_TASK_CPU_PERCENT', self.cli('report', failed))
@@ -511,6 +511,11 @@ class RunnerTests(Harness):
             self.wait(child, 1)
         template = self.cli('template')
         self.assertEqual(template, (ROOT / 'templates/task.md').read_text())
+        acceptance, output = template.split('## 验收标准\n')[1].split('## 输出格式\n')
+        for phrase in ('--verify-cmd', '可多次传入', '任意语言和项目', '必过反例/边界清单'):
+            self.assertIn(phrase, acceptance)
+        self.assertIn('只汇报改动文件、验证结论和未解决阻塞', output)
+        self.assertIn('前提没有变动时写「无」', output)
         self.assertEqual([line for line in template.splitlines() if line.startswith('## ')], [
             '## 背景', '## 目标', '## 约束', '## 不可变前提', '## 验收标准', '## 输出格式',
             '## 结论', '## 改动摘要', '## 前提变动', '## 未验证边界',
