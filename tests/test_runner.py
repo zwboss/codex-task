@@ -83,9 +83,9 @@ class BrowserTests(Harness):
             'plugins.browser@openai-bundled.enabled=false',
             'plugins.chrome@openai-bundled.enabled=false',
             'plugins.computer-use@openai-bundled.enabled=false',
-            'mcp_servers.node_repl.enabled=false',
         ):
             self.assertIn(setting, overrides)
+        self.assertNotIn('mcp_servers.node_repl.enabled=false', overrides)
         self.assertEqual('mcp_servers.playwright-extension.enabled=true' in overrides, browser == 'chrome')
 
     def test_start_defaults_to_no_browser(self):
@@ -93,6 +93,21 @@ class BrowserTests(Harness):
 
     def test_start_enables_chrome_devtools(self):
         self.assert_browser(self.start_with_browser('--browser', 'chrome'), 'chrome')
+
+    def test_start_disables_node_repl_only_when_configured(self):
+        codex_home = Path(self.env['CODEX_HOME'])
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / 'config.toml').write_text(
+            '[mcp_servers.node_repl]\ncommand = "node"\n',
+            encoding='utf-8',
+        )
+        receipt = self.start_with_browser()
+        self.assertTrue(receipt['started'])
+        run = Path(receipt['run'])
+        self.wait(run)
+        meta = json.loads((run / 'meta.json').read_text())
+        overrides = [value for flag, value in zip(meta['cmd'], meta['cmd'][1:]) if flag == '-c']
+        self.assertIn('mcp_servers.node_repl.enabled=false', overrides)
 
     def test_send_inherits_chrome_from_finished_run(self):
         parent = self.start_with_browser('--browser', 'chrome')

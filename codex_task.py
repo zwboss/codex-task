@@ -358,6 +358,32 @@ def sandbox_settings(policy, writable, engine='codex'):
                 writable_roots=list(writable), deny_read=deny)
 
 
+def codex_has_mcp_server(name, env=None):
+    """Return True only when Codex config.toml actually defines [mcp_servers.<name>].
+
+    codex-cli 0.172+ rejects `-c mcp_servers.<name>.enabled=false` with
+    `invalid transport in mcp_servers.<name>` when that table is absent from config.toml.
+    """
+    env = os.environ if env is None else env
+    codex_home = Path(env.get('CODEX_HOME') or (Path.home() / '.codex')).expanduser()
+    cfg = codex_home / 'config.toml'
+    if not cfg.is_file():
+        return False
+    try:
+        raw = cfg.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    try:
+        import tomllib
+        data = tomllib.loads(raw)
+        servers = data.get('mcp_servers')
+        return isinstance(servers, dict) and name in servers
+    except Exception:
+        import re
+        pat = rf'^\s*\[mcp_servers\.(?:{re.escape(name)}|["\']{re.escape(name)}["\'])(?:\.|\s*\])'
+        return bool(re.search(pat, raw, re.M))
+
+
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
            task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None,
            deep_research=False, browser='none', verify_plan=None):
@@ -398,8 +424,9 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
                '-c', 'plugins.unified-computer-use@openai-bundled.enabled=false',
                '-c', 'plugins.browser@openai-bundled.enabled=false',
                '-c', 'plugins.chrome@openai-bundled.enabled=false',
-               '-c', 'plugins.computer-use@openai-bundled.enabled=false',
-               '-c', 'mcp_servers.node_repl.enabled=false']
+               '-c', 'plugins.computer-use@openai-bundled.enabled=false']
+        if codex_has_mcp_server('node_repl'):
+            cmd.extend(['-c', 'mcp_servers.node_repl.enabled=false'])
         if browser == 'chrome':
             cmd.extend(['-c', 'mcp_servers.playwright-extension.enabled=true'])
         meta.update(cmd=cmd, **sandbox_settings(policy, writable))
