@@ -3,13 +3,46 @@
 from collections import Counter, defaultdict
 from os.path import basename, commonprefix
 
+from task_results import brief_text, clip_utf8, read_brief
 from task_shell import ROOT_HOSTS
+from task_verify import read_receipt
 
 
 TIERS = ('需关注', '远端未判定', '本地未判定', '预期内写入', '只读')
 GIT_CONTROL = set(
     'commit push tag reset checkout switch stash rebase merge cherry-pick branch config pull update-ref am remote worktree'.split()
 )
+REPORT_BYTES = 8 * 1024
+
+
+def verification_lines(run, *, full=False):
+    receipt = read_receipt(run)
+    if receipt is None:
+        return ['verify=unrecorded']
+    checks = receipt['checks']
+    line = f"verify={receipt['status']} passed={receipt['passed']}/{receipt['total']}"
+    if not full:
+        issues = [f"{c['id']} {c['status']} exit={c.get('exit_code')}" for c in checks if c['status'] != 'passed']
+        return [line + ('  ' + ' / '.join(issues) if issues else '')]
+    lines = [line]
+    for check in checks:
+        line = f"  {check['id']} {check['status']} exit={check.get('exit_code')}"
+        if check.get('log'):
+            line += (f" bytes={check.get('output_bytes')} truncated={check.get('truncated')}"
+                     f" elapsed_seconds={check.get('elapsed_seconds')} log={run / 'verify' / (check['id'] + '.log')}")
+        if answer := check.get('error') or check.get('reason'):
+            line += f' ({answer})'
+        lines.append(line)
+    return lines
+
+
+def mcp_line(calls):
+    unsure = [c['ref'] for c in calls if c['possible_write']]
+    shown = ','.join(unsure[:32])
+    if len(unsure) > 32:
+        shown += f'，另有 {len(unsure) - 32} 项，见 audit'
+    return (f'MCP 调用 {len(calls)} / 只读 {len(calls) - len(unsure)} / 未证实或失败 {len(unsure)}'
+            + (f'  {shown}' if shown else ''))
 
 
 def finding_tier(f, readonly):
@@ -55,7 +88,7 @@ def snapshot_lines(paths, direction, offset, compact):
     for directory, indices in groups.items():
         first = last = offset + indices[0] + 1
         if len(indices) == 1:
-            yield f'#S{first} snapshot/fileChange {direction} project exit=n/a  {paths[indices[0]]}'
+            yield f'#S{first} snapshot/fileChange {direction} project exit=n/a  {paths[indices[0]]}', 1
             continue
         ranges = []
         for i in indices[1:]:
@@ -65,10 +98,34 @@ def snapshot_lines(paths, direction, offset, compact):
                 first = number
             last = number
         ranges.append(f'#S{first}-#S{last}' if first != last else f'#S{first}')
-        yield f"{','.join(ranges)} {direction} project {directory}（{len(indices)} 个文件）"
+        yield f"{','.join(ranges)} {direction} project {directory}（{len(indices)} 个文件）", len(indices)
 
 
 def review_groups(data, readonly, repository=None):
+    counts, header, rows = _review_rows(data, readonly, repository)
+    return counts, [header, *(line for line, _, _ in rows)]
+
+
+def compact_command_line(prefix, exit_code, preview, limit=224):
+    """Preserve the command reference, rule, exit status and part of its preview."""
+    suffix = f' exit={exit_code}  '
+    line = prefix + suffix + preview
+    if len(line.encode('utf-8', errors='replace')) <= limit:
+        return line
+    prefix_limit = min(150, max(0, limit - len(suffix.encode()) - 32))
+    if len(prefix.encode('utf-8', errors='replace')) > prefix_limit:
+        prefix = clip_utf8(prefix, max(0, prefix_limit - 3)) + '…'
+    room = max(0, limit - len((prefix + suffix).encode('utf-8', errors='replace')) - 3)
+    return prefix + suffix + clip_utf8(preview, room) + '…'
+
+
+def compact_snapshot_line(line):
+    if len(line.encode('utf-8', errors='replace')) <= 224:
+        return line
+    return clip_utf8(line, 221) + '…'
+
+
+def _review_rows(data, readonly, repository):
     counts = [0] * len(TIERS)
     details = [[], []]
     local = defaultdict(list)
@@ -131,7 +188,9 @@ def review_groups(data, readonly, repository=None):
                 labels.append('命令输出中的临时单元 ' + ', '.join(receipts['units']))
             if len(command) > 180:
                 preview += '…'
-            details[tier].append(f"#{n} {' | '.join(labels)} exit={cmd['exit_code']}  {preview}")
+            prefix = f"#{n} {' | '.join(labels)}"
+            details[tier].append((f"{prefix} exit={cmd['exit_code']}  {preview}", 1,
+                                  compact_command_line(prefix, cmd['exit_code'], preview)))
         if grouped[2]:
             labels = {f"{f['rule']} ({f['reason']})" if f['rule'] == 'shell syntax' else f['rule']
                       for f in grouped[2]}
@@ -143,7 +202,8 @@ def review_groups(data, readonly, repository=None):
     differences = data.get('snapshot_event_difference', {})
     compact = sum(map(len, differences.values())) > 5
     for direction, paths in differences.items():
-        details[0].extend(snapshot_lines(paths, direction, serial, compact))
+        details[0].extend((line, count, compact_snapshot_line(line))
+                          for line, count in snapshot_lines(paths, direction, serial, compact))
         counts[0] += len(paths)
         serial += len(paths)
     if readonly:
@@ -154,39 +214,45 @@ def review_groups(data, readonly, repository=None):
                 target = repository or '目标未解析'
                 branch = data.get('git', {}).get('branch', {})
                 name = branch.get('after') or branch.get('before')
-                details[0].append(f'#S{serial} readonly git snapshot {key} changed project '
-                                  f'(仓库 {target}' + (f'；分支 {name}' if name else '') + ') exit=n/a')
-    lines = [' / '.join(f'{label} {count}' for label, count in zip(TIERS, counts))]
+                prefix = f'#S{serial} readonly git snapshot {key} changed project'
+                context = f'(仓库 {target}' + (f'；分支 {name}' if name else '') + ')'
+                line = f'{prefix} {context} exit=n/a'
+                details[0].append((line, 1, compact_snapshot_line(f'{prefix} exit=n/a  {context}')))
+    header = ' / '.join(f'{label} {count}' for label, count in zip(TIERS, counts))
+    rows = []
     for label, items in zip(TIERS, details):
         if items:
-            lines.extend([label, *items])
+            rows.extend([(label, 0, None), *items])
     if local:
-        lines.append(TIERS[2] + '  ' + '；'.join(f"{r} {','.join(refs)}" for r, refs in sorted(local.items())))
+        line = TIERS[2] + '  ' + '；'.join(f"{r} {','.join(refs)}" for r, refs in sorted(local.items()))
+        rows.append((line, counts[2], None))
     if expected:
-        lines.append(TIERS[3] + '  ' + ' '.join(f'{r}={v}' for r, v in sorted(expected.items())))
-    return counts, lines
+        rows.append((TIERS[3] + '  ' + ' '.join(f'{r}={v}' for r, v in sorted(expected.items())), counts[3], None))
+    return counts, header, rows
 
 
-def summary(data, meta, before, after, run_status, code, children, final):
+def summary(data, meta, before, after, run_status, code, children, run):
     changes = data['workspace_changes']
     commits = data.get('new_commits')
     tok = data['tokens']
-    _, review = review_groups(data, meta.get('readonly', False), meta.get('repo_key') or meta.get('cwd'))
+    _, review_header, rows = _review_rows(data, meta.get('readonly', False), meta.get('repo_key') or meta.get('cwd'))
     heads = data['git'].get('head', {})
     head = heads.get('after') or 'unknown'
     if heads.get('before') and heads['before'] != head:
         head = heads['before'] + '→' + head
-    revisions = 'unknown' if commits is None else ','.join(commits) or '0'
+    revisions = 'unknown' if commits is None else clip_utf8(','.join(commits), 240) or '0'
     violation = data['readonly_violation']
-    lines = [
-        review[0],
-        f"status={run_status} exit_code={code} elapsed_seconds={data.get('elapsed_seconds')} "
+    top = [
+        review_header,
+        f"status={clip_utf8(str(run_status), 80)} exit_code={clip_utf8(str(code), 20)} elapsed_seconds={data.get('elapsed_seconds')} "
         f"turns={data['turns']} tokens(run/thread/last)={tok['run_total']}/{tok['thread_total']}/{tok['last_turn']} "
-        f"readonly_violation={violation if violation is not None else 'unknown'} new_commits={revisions} head={head}"
+        f"readonly_violation={violation if violation is not None else 'unknown'} new_commits={revisions} head={clip_utf8(head, 180)}"
         + (' readonly=True' if meta.get('readonly') else ''),
         *(['!!! 越界' if violation else data['readonly_verdict']] if meta.get('readonly') else []),
-        *review[1:],
+        *verification_lines(run),
+        mcp_line(data.get('mcp_calls', [])),
     ]
+    lines = []
     if meta.get('reason') and meta['reason'] != 'completed':
         lines.append(str(meta['reason']))
     lines.append('workspace_changes=' + ('unknown' if changes is None else str(len(changes))))
@@ -235,5 +301,54 @@ def summary(data, meta, before, after, run_status, code, children, final):
                 value = round(value, 4)
             values.append(f"{key}={value if value is not None else 'unknown'}")
         lines.append('usage ' + ' '.join(values))
-    lines.extend(data['limitations'])
-    return '\n'.join(lines) + f"\n\n== {meta.get('engine') or 'codex'} final message\n" + final
+    lines = data['limitations'] + lines
+    brief = read_brief(run)
+    footer = f'详情见 `report --full` 和 `audit`。全文见 `result.md`（{run / "result.md"}）'
+    title = f"== {clip_utf8(meta.get('engine') or 'codex', 64)} final message"
+    fixed = '\n'.join([*top, '', title, '', footer, ''])
+    remaining = max(0, REPORT_BYTES - len(fixed.encode('utf-8', errors='replace')))
+    audit_available = remaining
+    sized = []
+    for line, count, compact in rows:
+        line = compact if compact is not None else line
+        sized.append((line, count, len(line.encode('utf-8', errors='replace')) + 1))
+    if sum(size for _, _, size in sized) > audit_available:
+        total = sum(count for _, count, _ in sized)
+        audit_available -= len(f'另有 {total} 项，见 `audit`\n'.encode())
+    omitted = 0
+    detail = []
+    for line, count, size in sized:
+        if size <= audit_available:
+            detail.append(line)
+            audit_available -= size
+        else:
+            omitted += count
+    if omitted:
+        note = f'另有 {omitted} 项，见 `audit`'
+        detail.append(note)
+    used = sum(len(line.encode('utf-8', errors='replace')) + 1 for line in detail)
+    available = max(0, remaining - used)
+    # Once the references are fixed, a long command preview can share its space
+    # with the brief's headings or excerpt. Never remove a row to do this.
+    if omitted and available < 96:
+        for i in reversed(range(len(detail))):
+            label, sep, preview = detail[i].partition('  ')
+            if not sep or not label.startswith('#') or ' exit=' not in label:
+                continue
+            size = len(preview.encode('utf-8', errors='replace'))
+            limit = max(24, size - (96 - available))
+            if size > limit:
+                shorter = clip_utf8(preview, limit - 3) + '…'
+                detail[i] = label + sep + shorter
+                available += size - len(shorter.encode())
+            if available >= 96:
+                break
+    body = brief_text(brief, limit=min(4 * 1024 + 128, available))
+    available -= len(body.encode())
+    for line in lines:
+        line = clip_utf8(line, 768)
+        size = len(line.encode()) + 1
+        if size <= available:
+            detail.append(line)
+            available -= size
+    return clip_utf8('\n'.join([*top, *detail, '', title, body, footer, '']), REPORT_BYTES)

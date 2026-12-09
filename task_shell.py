@@ -1,20 +1,26 @@
 """Bounded static audit of recorded POSIX shell text. Never execute or source input."""
 
+import base64
+import hashlib
+import json
 import os
 import re
+import stat
 import sys
 from collections import deque
 from string import ascii_letters, digits
 
-from task_policy import load as _load_policy
+from task_policy import load as _load_policy, validate_wrappers
 
 # ssh host aliases that log in as root (policy root_hosts); root@host and User=root are always recognized.
-ROOT_HOSTS = frozenset(_load_policy().get('root_hosts') or ())
+_POLICY = _load_policy()
+ROOT_HOSTS = frozenset(_POLICY['root_hosts'] or ())
 
 BARE = re.compile(r"""[^\s;&|()<>'"\\]+""")
 DOUBLE = re.compile(r'[^"\\]+')
 VAR = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
 SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
+SYSTEM_SHELLS = frozenset(f'{directory}/{name}' for directory in ('/bin', '/usr/bin') for name in SHELLS)
 SEP = {';', '&&', '||', '|', '|&', '&', '\n', '(', ')'}
 REDIR = {'>', '>>', '>|', '<>', '&>', '&>>', '>&'}
 OPS = ('&>>', '<<<', '<<-', '&&', '||', '|&', '&>', '>>', '<<', '<>', '>&', '<&', '>|')
@@ -69,6 +75,115 @@ NUL_COMMAND = '<command included NUL byte>'  # App Server's display text for rej
 SENSITIVE = ('.ssh', '.claude', '.config', '.codex')
 MAX_PATH = 4096
 MAX_DEPTH = 6
+WRAPPER_METACHARS = frozenset(';&|()<>\\$`~*?{}[]#!\0')
+BASE64URL = frozenset(ascii_letters + digits + '_-')
+
+
+def _bind_wrappers(entries):
+    return [(entry, os.path.realpath(entry['interpreter']), os.path.realpath(entry['script'])) for entry in entries]
+
+
+TRUSTED_WRAPPERS = _bind_wrappers(_POLICY['trusted_command_wrappers'])
+
+
+def _matches_hash(path, expected):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return False
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                block = stream.read(min(remaining, 64 * 1024))
+                if not block:
+                    return False
+                remaining -= len(block)
+                digest.update(block)
+            return (os.fstat(stream.fileno()).st_ctime_ns == before.st_ctime_ns
+                    and digest.hexdigest() == expected.lower())
+    except (OSError, ValueError):
+        return False
+
+
+def _json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f'invalid JSON constant {value}')
+
+
+def _literal_wrapper_word(raw):
+    quote = None
+    for char in raw:
+        if quote:
+            if char == quote:
+                quote = None
+            elif char == '\0' or quote == '"' and char in '\\$`':
+                return False
+        elif char in "'\"":
+            quote = char
+        elif char in WRAPPER_METACHARS or char.isspace():
+            return False
+    return quote is None
+
+
+def _literal_argv(script):
+    argv = []
+    previous = 0
+    for kind, word, start, end in tokens(script):
+        if (kind != 'word' or not _literal_wrapper_word(script[start:end])
+                or script[previous:start].strip(' \t')):
+            return None
+        previous = end
+        argv.append(word)
+    if script[previous:].strip(' \t'):
+        return None
+    return argv
+
+
+def _decode_wrapper(script, wrappers):
+    argv = _literal_argv(script)
+    if argv is None:
+        return None
+    if argv[:1] == ['exec']:
+        argv.pop(0)
+    for entry, interpreter, script_path in wrappers:
+        prefix = [entry['interpreter'], entry['script'], *entry['argv_prefix']]
+        if (len(argv) != len(prefix) + 1 or argv[:-1] != prefix
+                or os.path.realpath(argv[0]) != interpreter or os.path.realpath(argv[1]) != script_path
+                or not os.path.isfile(interpreter) or not os.path.isfile(script_path)):
+            continue
+        encoded = argv[-1]
+        if len(encoded) > 64 * 1024:
+            continue
+        unpadded = encoded.rstrip('=')
+        if not unpadded or len(encoded) - len(unpadded) > 2 or any(c not in BASE64URL for c in unpadded):
+            continue
+        try:
+            raw = base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True)
+            canonical = base64.urlsafe_b64encode(raw).decode('ascii')
+            if len(raw) > 48 * 1024 or encoded not in (canonical, canonical.rstrip('=')):
+                continue
+            payload = json.loads(raw.decode('utf-8'), object_pairs_hook=_json_object,
+                                 parse_constant=_reject_json_constant)
+            if not isinstance(payload, dict) or payload.keys() - set(entry['allowed_payload_keys']):
+                continue
+            inner = payload.get(entry['command_field'])
+            if not isinstance(inner, str) or not inner.strip() or '\0' in inner:
+                continue
+            inner.encode('utf-8')  # JSON escapes may otherwise introduce lone surrogates.
+        except (ValueError, RecursionError):
+            continue
+        expected = entry.get('script_sha256')
+        if not expected or _matches_hash(script_path, expected):
+            return inner
+    return None
 
 
 class QuotedLiteral(str):
@@ -157,10 +272,9 @@ def tokens(script):
                     pieces.append(part[0])
                     i = part.end()
             word = ''.join(pieces)
-            if len(word) < MAX_PATH and script[start] in ("'", '"') and script[i - 1] == script[start]:
-                raw = script[start:i]
-                if raw.count(script[start]) == 2 and (script[start] == "'" or not any(c in raw for c in '$`\\')):
-                    word = QuotedLiteral(word)
+            raw = script[start:i]
+            if len(word) < MAX_PATH and any(quote in raw for quote in ("'", '"')) and _literal_wrapper_word(raw):
+                word = QuotedLiteral(word)
             if (
                 i < len(script)
                 and script[i] in '<>'
@@ -632,13 +746,231 @@ def tar(args, remote, file, hit):
         hit('remote program', 'unknown', remote, 'tar options')
 
 
+def sed_expression(expression, file):
+    expression = expression.strip()
+    position = 0
+    while position < len(expression):
+        for number in range(2):
+            start = position
+            if position < len(expression) and expression[position] in '0123456789':
+                while position < len(expression) and expression[position] in '0123456789':
+                    position += 1
+            elif position < len(expression) and expression[position] == '$':
+                position += 1
+            elif position < len(expression) and expression[position] == '/':
+                position += 1
+                while position < len(expression) and expression[position] != '/':
+                    position += 2 if expression[position] == '\\' else 1
+                if position >= len(expression):
+                    return False
+                position += 1
+            elif number:
+                return False
+            if start == position:
+                break
+            while position < len(expression) and expression[position] in ' \t':
+                position += 1
+            if number == 0 and position < len(expression) and expression[position] == ',':
+                position += 1
+                while position < len(expression) and expression[position] in ' \t':
+                    position += 1
+                continue
+            break
+        if position < len(expression) and expression[position] == '!':
+            position += 1
+        while position < len(expression) and expression[position] in ' \t':
+            position += 1
+        if position == len(expression):
+            return False
+        command = expression[position]
+        position += 1
+        if command == 'p':
+            while position < len(expression) and expression[position] in ' \t':
+                position += 1
+            if position == len(expression):
+                return True
+            if expression[position] not in ';\n':
+                return False
+            position += 1
+            while position < len(expression) and expression[position] in ' \t\n':
+                position += 1
+            continue
+        if command == 's' and position < len(expression) and expression[position] not in '\\\n':
+            delimiter = expression[position]
+            position += 1
+            for _ in range(2):
+                while position < len(expression) and expression[position] != delimiter:
+                    position += 2 if expression[position] == '\\' else 1
+                if position >= len(expression):
+                    return False
+                position += 1
+            while position < len(expression) and expression[position] in '0123456789gpIiMm':
+                position += 1
+            if position >= len(expression):
+                return False
+            if expression[position] != 'w':
+                return False
+            position += 1
+            command = 'w'
+        if command not in ('w', 'W'):
+            return False
+        end = expression.find('\n', position)
+        end = len(expression) if end < 0 else end
+        target = expression[position:end].strip()
+        if not target:
+            return False
+        file('sed', target)
+        position = end
+        while position < len(expression) and expression[position] in ' \t\n':
+            position += 1
+    return True
+
+
+def dynamic_argument(arg, variables):
+    return not isinstance(arg, QuotedLiteral) and ('$' in arg or expand(arg, variables) is None)
+
+
+def sed_command(args, variables, remote, file, hit):
+    expressions = []
+    operands = []
+    script_file = False
+    in_place = False
+    options = True
+    unknown = any(dynamic_argument(arg, variables) for arg in args)
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if options and arg == '--':
+            options = False
+        elif options and arg.startswith('--'):
+            option, equal, value = arg.partition('=')
+            if option in ('--quiet', '--silent', '--regexp-extended', '--separate') and not equal:
+                continue
+            if option == '--in-place':
+                in_place = True
+            elif option in ('--expression', '--file'):
+                if not equal:
+                    if i == len(args):
+                        unknown = True
+                        continue
+                    value = args[i]
+                    i += 1
+                if option == '--file':
+                    script_file = True
+                    unknown = True
+                else:
+                    expressions.append(value)
+            else:
+                unknown = True
+        elif options and arg.startswith('-') and arg != '-':
+            for index, flag in enumerate(arg[1:], start=1):
+                if flag in ('n', 'E', 'r', 's'):
+                    continue
+                if flag == 'i':
+                    in_place = True
+                    break
+                if flag in ('e', 'f'):
+                    value = arg[index + 1:]
+                    if not value:
+                        if i == len(args):
+                            unknown = True
+                            break
+                        value = args[i]
+                        i += 1
+                    if flag == 'f':
+                        script_file = True
+                        unknown = True
+                    else:
+                        expressions.append(value)
+                    break
+                unknown = True
+                break
+        else:
+            operands.append(arg)
+    if not expressions and not script_file and operands:
+        expressions.append(operands.pop(0))
+    if in_place:
+        for operand in operands or ['']:
+            file('sed', operand)
+    for expression in expressions:
+        if not sed_expression(expression, file):
+            unknown = True
+    if not expressions and not script_file:
+        unknown = True
+    if unknown or remote:
+        hit('remote program' if remote else 'sed', 'unknown', remote or 'unknown', 'sed expression')
+
+
+def rg_readonly(args, variables):
+    flags = {
+        '--files', '--hidden', '--no-hidden', '--no-heading', '--heading', '--line-number', '--no-line-number',
+        '--ignore-case', '--case-sensitive', '--smart-case', '--fixed-strings', '--word-regexp',
+        '--files-with-matches', '--count', '--quiet', '--no-ignore', '--no-ignore-vcs', '--follow',
+        '--no-follow', '--with-filename', '--no-filename', '--text', '--invert-match', '--no-messages',
+        '--only-matching',
+    }
+    values = {
+        '--glob', '--iglob', '--type', '--type-not', '--regexp', '--after-context', '--before-context',
+        '--context', '--max-count', '--max-columns', '--encoding', '--color',
+    }
+    numeric = {'--after-context', '--before-context', '--context', '--max-count', '--max-columns'}
+    short_flags = set('niSFwlcqHIvsLo')
+    short_values = set('gteABCMm')
+    short_numeric = set('ABCMm')
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == '--':
+            break
+        if dynamic_argument(arg, variables):
+            # A literal first character keeps every expanded filename in operand position.
+            if (0 < len(arg) < MAX_PATH and (arg[0].isalnum() or arg[0] in './_')
+                    and any(c in '*?[' for c in arg)
+                    and all(c.isalnum() or c in '/._-*?[]!' for c in arg)):
+                continue
+            return False
+        if arg.startswith('--'):
+            option, equal, value = arg.partition('=')
+            if option in flags and not equal:
+                continue
+            if option not in values:
+                return False
+            if not equal:
+                if i == len(args):
+                    return False
+                value = args[i]
+                i += 1
+            elif isinstance(arg, QuotedLiteral):
+                value = QuotedLiteral(value)
+            if dynamic_argument(value, variables):
+                return False
+            if not value or (value.startswith('-') and option != '--regexp') or option in numeric and not value.isdigit():
+                return False
+        elif arg.startswith('-') and arg != '-':
+            for index, flag in enumerate(arg[1:], start=1):
+                if flag in short_flags:
+                    continue
+                if flag not in short_values:
+                    return False
+                value = arg[index + 1:]
+                if not value:
+                    if i == len(args):
+                        return False
+                    value = args[i]
+                    i += 1
+                elif isinstance(arg, QuotedLiteral):
+                    value = QuotedLiteral(value)
+                if dynamic_argument(value, variables):
+                    return False
+                if not value or (value.startswith('-') and flag != 'e') or flag in short_numeric and not value.isdigit():
+                    return False
+                break
+    return True
+
+
 def filesystem(name, args, remote, file, hit):
-    if name == 'sed' and not any(
-        a.startswith('--in-place') or a.startswith('-') and not a.startswith('--') and 'i' in a[1:] for a in args
-    ):
-        if remote:
-            hit('remote program', 'unknown', remote, 'sed expression')
-        return
     operands = []
     dest = None
     j = 0
@@ -663,8 +995,6 @@ def filesystem(name, args, remote, file, hit):
         elif not a.startswith('-') or a == '-':
             operands.append(a)
     if name in ('chmod', 'chown') and not any(a.startswith('--reference=') for a in args):
-        operands = operands[1:]
-    if name == 'sed' and not any(a.startswith(('-e', '-f', '--expression', '--file')) for a in args):
         operands = operands[1:]
     if name in ('cp', 'install', 'ln') and not (name == 'install' and '-d' in args):
         operands = (
@@ -691,7 +1021,7 @@ def stdin_text(source):
 
 
 def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=None, confirmed_paths=None,
-            command_has_nul=False):
+            command_has_nul=False, trusted_command_wrappers=None):
     from task_sources import Sources
 
     sources = sources if sources is not None else Sources()
@@ -699,6 +1029,8 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
     findings = {}
     home = os.path.expanduser('~')
     root = os.path.abspath(root)
+    wrappers = (TRUSTED_WRAPPERS if trusted_command_wrappers is None
+                else _bind_wrappers(validate_wrappers(trusted_command_wrappers)))
 
     def add(rule, effect, target, reason, **evidence):
         evidence = {k: v for k, v in evidence.items() if v is not None}
@@ -709,7 +1041,8 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
             )
         return effect
 
-    def scan(script, cwd, remote, depth, stdin=None, strict=False, capture=None, hints=None, resource_args=None, guarded=False):
+    def scan(script, cwd, remote, depth, stdin=None, strict=False, capture=None, hints=None, resource_args=None,
+             guarded=False, allow_wrapper=False):
         scope = remote or 'local-other'
         if depth > MAX_DEPTH:
             return add('shell', 'unknown', remote or 'unknown', 'nesting limit')
@@ -719,6 +1052,18 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
                 sources.forget(None)
             reason = '命令含 NUL 字节，无法解析写入目标' if nul_evidence else 'invalid shell text'
             return add('shell syntax', 'unknown', remote or 'unknown', reason)
+        if allow_wrapper and wrappers:
+            inner = _decode_wrapper(script, wrappers)
+            if inner is None:
+                launcher = _literal_argv(script)
+                if (launcher is not None and len(launcher) == 3 and launcher[0] in SYSTEM_SHELLS
+                        and launcher[1] in ('-c', '-lc')):
+                    inner = _decode_wrapper(launcher[2], wrappers)
+            if inner is not None:
+                effect = scan(inner, cwd, remote, depth + 1, strict=True, capture=capture)
+                if effect == 'read' and not findings:
+                    add('trusted wrapper', 'read', 'local-other', 'decoded command')
+                return effect
         variables = {'HOME': '$' if remote else home, 'PWD': cwd or '$'}
         expressions = {}
         outcomes = set()
@@ -803,11 +1148,40 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
             assignments = []
             while i < len(argv):
                 w = argv[i]
-                if w in ('sudo', 'env'):
-                    j = option_index(argv, {'-u', '-g', '--user', '--group', '-C', '--chdir'}, i + 1)
-                    if j > i + 1 and (remote or any(a in ('-C', '--chdir') for a in argv[i + 1 : j])):
+                if w in ('sudo', 'env', '/bin/env', '/usr/bin/env'):
+                    env = w != 'sudo'
+                    j = option_index(argv, {'-u', '-g', '--user', '--group', '--unset', '-C', '--chdir'}, i + 1)
+                    options = argv[i + 1 : j]
+                    if env and any(a.startswith('-S') or a == '--split-string'
+                                   or a.startswith('--split-string=') for a in options):
+                        hit('command wrapper', 'unknown', remote or 'unknown', 'env split command')
+                        return
+                    if j > i + 1 and (env or remote or any(a in ('-C', '--chdir') for a in options)):
                         hit('command wrapper', 'unknown', remote or 'unknown', 'options change execution context')
+                    if env and j < len(argv) and '=' in argv[j] and argv[j].partition('=')[0].isidentifier():
+                        hit('command wrapper', 'unknown', remote or 'unknown', 'environment assignment')
                     i = j
+                elif w == 'exec':
+                    i += 1
+                    while i < len(argv) and argv[i].startswith('-') and argv[i] != '-':
+                        option = argv[i]
+                        i += 1
+                        if option == '--':
+                            break
+                        if option.startswith('--'):
+                            hit('command wrapper', 'unknown', remote or 'unknown', 'unrecognized exec option')
+                            return
+                        for n, char in enumerate(option[1:], start=1):
+                            if char == 'a':
+                                if n == len(option) - 1:
+                                    if i == len(argv):
+                                        hit('command wrapper', 'unknown', remote or 'unknown', 'incomplete exec option')
+                                        return
+                                    i += 1
+                                break
+                            if char not in ('c', 'l'):
+                                hit('command wrapper', 'unknown', remote or 'unknown', 'unrecognized exec option')
+                                return
                 elif w in (
                     'if',
                     'while',
@@ -820,7 +1194,6 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
                     '{',
                     'time',
                     'command',
-                    'exec',
                 ):
                     if w == 'command' and argv[i + 1 : i + 2] in (['-v'], ['-V']):
                         return
@@ -892,6 +1265,12 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
                 ):
                     sources.remember(output_paths[0][1], bodies[0])
             python = name in ('python', 'python3') or name.startswith('python3.') and name[8:].isdigit()
+            if wrappers and any(
+                    (python or argv[i] == entry['interpreter'] or expand(argv[i], variables) is None)
+                    and any(os.path.basename(entry['script']) == os.path.basename(arg) for arg in args)
+                    for entry, _, _ in wrappers):
+                hit('python', 'unknown', remote or 'unknown', 'unverified wrapper invocation')
+                return
             if ambiguous_input or bodies and not have_heredoc:
                 input_body = None
             elif stdin is not None and not piped and input_count == 0 and not bodies:
@@ -1043,7 +1422,19 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
                     # TMPDIR and -p can select a directory other than /tmp.
                     hit(name, 'unknown', remote or 'unknown', 'runtime temporary directory')
                 return
-            if name in ('cp', 'mv', 'install', 'ln', 'rm', 'chmod', 'chown', 'mkdir', 'touch', 'tee', 'sed'):
+            if name in ('sed', 'rg'):
+                if strict and '/' in argv[i] and os.path.dirname(argv[i]) not in ('/bin', '/usr/bin', '/sbin', '/usr/sbin'):
+                    hit('remote program' if remote else 'shell program', 'unknown', remote or 'unknown',
+                        'custom executable')
+                    return
+                if assignments and strict:
+                    hit('command wrapper', 'unknown', remote or 'unknown', 'environment assignment')
+                if name == 'sed':
+                    sed_command(args, variables, remote, file, hit)
+                elif not rg_readonly(args, variables):
+                    hit('remote program' if remote else 'rg', 'unknown', remote or 'unknown', 'rg options')
+                return
+            if name in ('cp', 'mv', 'install', 'ln', 'rm', 'chmod', 'chown', 'mkdir', 'touch', 'tee'):
                 filesystem(name, args, remote, file, hit)
                 return
             if name in ('curl', 'wget'):
@@ -1301,7 +1692,7 @@ def analyze(command, cwd, root, sources=None, *, write_paths=None, read_logs=Non
         return strongest(outcomes)
 
     paths = set() if write_paths is not None or confirmed_paths is not None else None
-    scan(command, os.path.abspath(cwd), None, 0, capture=paths)
+    scan(command, os.path.abspath(cwd), None, 0, capture=paths, allow_wrapper=not command_has_nul)
     if write_paths is not None:
         write_paths.update(os.path.relpath(p, root) for p in paths if location(p, root) == 'project')
     if confirmed_paths is not None:

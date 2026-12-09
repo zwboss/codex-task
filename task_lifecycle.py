@@ -117,12 +117,14 @@ def context_share(run, meta):
 
 
 def handoff(prev_run, prev_meta, first_prompt, reason):
-    def tail(path):
-        try:
-            text = path.read_text(errors='replace')
-        except OSError:
-            return '(missing)'
-        return text if len(text) <= HANDOFF_CHARS else '...(前文省略)\n' + text[-HANDOFF_CHARS:]
+    from task_results import brief_text, read_brief
+
+    brief = read_brief(prev_run)
+    previous = brief_text(brief)
+    verification = brief.get('verification') if brief else None
+    verification_line = (f"宿主验真：verify={verification['status']} "
+                         f"passed={verification['passed']}/{verification['total']}\n"
+                         if verification else '')
     diff = ''
     if prev_meta.get('git') and Path(prev_meta['cwd']).is_dir():
         from task_audit import git_bytes
@@ -132,7 +134,7 @@ def handoff(prev_run, prev_meta, first_prompt, reason):
                 else first_prompt[:HANDOFF_CHARS] + '\n...(后文省略，完整内容见文件)')
     return (f'# 交接（{reason}，本会话是同一任务的新会话）\n\n'
             f'## 原始任务单（{prev_meta.get("task")} 的第一轮）\n{original}\n\n'
-            f'## 上一轮最终报告（run {prev_run.name}）\n{tail(prev_run / "result.md")}\n\n'
+            f'## 上一轮最终报告（run {prev_run.name}）\n{previous}\n{verification_line}\n'
             f'## 当前工作区未提交改动（git diff --stat）\n{diff or "(无或非 git 目录)"}\n\n'
             '以上是背景。需要细节时直接读仓库和文件，不要凭交接摘要推断。\n\n'
             '# 本轮任务\n\n')

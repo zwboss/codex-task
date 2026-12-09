@@ -119,6 +119,36 @@ class BrowserTests(Harness):
 
 
 class RunnerTests(Harness):
+    def test_completed_turn_with_slow_eof_cleanup(self):
+        prompt = self.base / 'prompt'
+        prompt.write_text('instant delayed EOF')
+        for flags in ([], ['--verify-cmd', 'true']):
+            with self.subTest(flags=flags):
+                run = Path(json.loads(self.cli('start', '--cwd', self.work, '--prompt-file', prompt, *flags))['run'])
+                self.assertEqual(self.wait(run, code=int(bool(flags))), prompt.read_text())
+                verification = json.loads((run / 'verify.json').read_text())
+                self.assertEqual(verification['status'], 'skipped' if flags else 'not_requested')
+                if flags:
+                    self.assertIn('app-server did not exit', json.loads((run / 'meta.json').read_text())['reason'])
+
+    def test_host_check_observes_published_agent_result(self):
+        import shlex
+
+        (self.work / 'wire').symlink_to(self.base / 'fixture-wire')
+        prompt = self.base / 'prompt'
+        prompt.write_text('legacy omitted\nreadonly')
+        command = shlex.join([sys.executable, '-c',
+                              'import os; from pathlib import Path; '
+                              'path = next(Path(os.environ["CODEX_TASK_RUNS"]).glob("*/meta.json")); '
+                              'assert not (path.parent / "exit_code").exists(); print(path.read_text())'])
+        run = Path(json.loads(self.cli('start', '--cwd', self.work, '--prompt-file', prompt,
+                                       '--readonly', '--verify-cmd', command))['run'])
+        self.wait(run)
+        at_verify = json.loads((run / 'verify/v1.log').read_text())
+        self.assertEqual(at_verify['engine_outcome']['exit_code'], 0)
+        self.assertEqual(at_verify['readonly_verdict'], '只读通过')
+        self.assertIs(at_verify['readonly_violation'], False)
+
     def test_manager_unavailable_and_invalid_limit(self):
         self.env.update(DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/codex-task-test-bus',
                         CODEX_TASK_CPU_PERCENT='100', CODEX_TASK_NICE='12')
@@ -479,8 +509,12 @@ class RunnerTests(Harness):
         finally:
             self.cli('stop', child)
             self.wait(child, 1)
-        self.assertEqual(self.cli('template'), (ROOT / 'templates/task.md').read_text())
-        self.assertEqual(self.cli('template').count('## '), 5)
+        template = self.cli('template')
+        self.assertEqual(template, (ROOT / 'templates/task.md').read_text())
+        self.assertEqual([line for line in template.splitlines() if line.startswith('## ')], [
+            '## 背景', '## 目标', '## 约束', '## 不可变前提', '## 验收标准', '## 输出格式',
+            '## 结论', '## 改动摘要', '## 前提变动', '## 未验证边界',
+        ])
 
     def test_prompt_mismatch_and_missing_echo(self):
         run = self.start('mismatch', success=False)

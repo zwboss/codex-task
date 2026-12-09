@@ -67,6 +67,8 @@ while True:
     except queue.Empty:
         continue
     if not raw:
+        if message == 'instant delayed EOF':
+            time.sleep(30)
         break
     req = json.loads(raw)
     with open('wire', 'a') as f:

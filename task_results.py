@@ -1,4 +1,7 @@
 """Select final answers and restore them when a worker cannot close its run."""
+import hashlib
+import json
+import re
 import shutil
 import subprocess
 import time
@@ -7,6 +10,151 @@ from task_io import atomic, jsonl_records, load, locked, save
 
 CODEX_ANSWER_EVENTS = (b'"item/started"', b'"item/completed"', b'"turn/started"', b'"turn/completed"')
 STARTUP_GRACE = 600
+BRIEF_SECTIONS = dict(conclusion='结论', changes='改动摘要', assumption_diff='前提变动', unverified='未验证边界')
+SECTION_KEYS = {label: key for key, label in BRIEF_SECTIONS.items()}
+BRIEF_BYTES = 1024
+FENCE = re.compile(rb'^ {0,3}(`{3,}|~{3,})([^\r\n]*)')
+HEADING = re.compile(rb'^ {0,3}##(?:[ \t]+|\r?\n|$)')
+
+
+def clip_utf8(text, size):
+    return text.encode('utf-8', errors='replace')[:size].decode('utf-8', errors='ignore')
+
+
+def _result_brief(path):
+    """Hash and scan the result with bounded reads, including oversized single lines."""
+    digest = hashlib.sha256()
+    head, tail = bytearray(), bytearray()
+    sections = {}
+    total = 0
+    section, fence = None, None
+    new_line = True
+    cut = False
+    try:
+        stream = path.open('rb')
+    except FileNotFoundError:
+        return None
+    with stream:
+        while chunk := stream.readline(32 * 1024):
+            digest.update(chunk)
+            total += len(chunk)
+            head.extend(chunk[:BRIEF_BYTES - len(head)])
+            tail.extend(chunk)
+            del tail[:-(BRIEF_BYTES // 2)]
+            heading = None
+            if new_line:
+                marker = FENCE.match(chunk)
+                if marker:
+                    marks, rest = marker.groups()
+                    if fence is None and (marks.startswith(b'~') or b'`' not in rest):
+                        fence = marks
+                    elif fence and marks.startswith(fence) and not rest.strip() and chunk.endswith(b'\n'):
+                        fence = None
+                elif fence is None and (chunk.endswith(b'\n') or len(chunk) < 32 * 1024):
+                    match = HEADING.match(chunk)
+                    if match:
+                        title = chunk[match.end():].rstrip()
+                        bare = title.rstrip(b'#')
+                        if bare.endswith((b' ', b'\t')):
+                            title = bare.rstrip(b' \t')
+                        heading = SECTION_KEYS.get(title.decode('utf-8', errors='replace'))
+                        section = heading
+                        if heading:
+                            sections.setdefault(heading, bytearray())
+            new_line = chunk.endswith(b'\n')
+            if section and not heading:
+                body = sections[section]
+                room = BRIEF_BYTES - len(body)
+                body.extend(chunk[:room])
+                cut |= len(chunk) > room
+    structured = bool(sections)
+    excerpt = ''
+    if not structured:
+        cut = total > BRIEF_BYTES
+        if cut:
+            first = head[:448].decode('utf-8', errors='ignore')
+            last = tail[-448:].decode('utf-8', errors='ignore')
+            omitted = total - len(first.encode()) - len(last.encode())
+            excerpt = f'{first}\n… 省略 {omitted} 字节 …\n{last}'
+        else:
+            excerpt = head.decode('utf-8', errors='replace')
+    return dict(version=1, result_sha256=digest.hexdigest(), result_bytes=total, structured=structured,
+                sections={key: sections.get(key, b'').decode('utf-8', errors='ignore').strip()
+                          for key in BRIEF_SECTIONS}, excerpt=excerpt, truncated=cut)
+
+
+def read_brief(run, *, cached=True):
+    from task_verify import read_receipt
+
+    result = run / 'result.md'
+    brief = None
+    if cached:
+        try:
+            with (run / 'brief.json').open('rb') as stream:
+                raw = stream.read(32 * 1024 + 1)
+            stored = json.loads(raw) if len(raw) <= 32 * 1024 else None
+            if _valid_brief(stored):
+                with result.open('rb') as stream:
+                    digest = hashlib.sha256()
+                    size = 0
+                    while chunk := stream.read(64 * 1024):
+                        digest.update(chunk)
+                        size += len(chunk)
+                if stored['result_sha256'] == digest.hexdigest() and stored['result_bytes'] == size:
+                    brief = stored
+        except (OSError, ValueError, RecursionError):
+            pass
+    if brief is None:
+        brief = _result_brief(result)
+    if brief is None:
+        return None
+    receipt = read_receipt(run)
+    brief['verification'] = ({key: receipt[key] for key in ('status', 'passed', 'total')} if receipt else None)
+    return brief
+
+
+def _valid_brief(stored):
+    if not isinstance(stored, dict) or type(stored.get('version')) is not int or stored['version'] != 1:
+        return False
+    sections = stored.get('sections')
+    return (isinstance(sections, dict) and sections.keys() == BRIEF_SECTIONS.keys()
+            and all(isinstance(value, str) and len(value.encode('utf-8')) <= BRIEF_BYTES
+                    for value in [*sections.values(), stored.get('excerpt')])
+            and type(stored.get('structured')) is bool and type(stored.get('truncated')) is bool
+            and type(stored.get('result_bytes')) is int and isinstance(stored.get('result_sha256'), str))
+
+
+def write_brief(run):
+    save(run / 'brief.json', read_brief(run, cached=False))
+
+
+def brief_text(brief, *, limit=4 * BRIEF_BYTES + 128):
+    if brief is None:
+        return clip_utf8('(no result.md)', limit)
+    if not brief['structured']:
+        excerpt = brief['excerpt']
+        encoded = excerpt.encode('utf-8', errors='replace')
+        if len(encoded) <= limit:
+            return excerpt
+        marker = '\n… 省略 …\n'
+        room = limit - len(marker.encode())
+        if room < 0:
+            return clip_utf8(excerpt, limit)
+        first = clip_utf8(excerpt, room // 2)
+        tail_size = room - len(first.encode())
+        last = encoded[-tail_size:].decode('utf-8', errors='ignore') if tail_size else ''
+        return first + marker + last
+    sections = [(f'## {label}\n', brief['sections'][key]) for key, label in BRIEF_SECTIONS.items()
+                if brief['sections'][key]]
+    remaining = limit - sum(len(title.encode()) + 2 for title, _ in sections)
+    if remaining < 0:
+        return ''
+    lines = []
+    for i, (title, body) in enumerate(sections):
+        body = clip_utf8(body, remaining // (len(sections) - i))
+        remaining -= len(body.encode())
+        lines.append(title + body)
+    return '\n\n'.join(lines)
 
 
 def turn_event(method, params):
@@ -134,26 +282,37 @@ def abandoned(meta, *, allow_missing_pid=False):
 
 def recover_run(run, meta, *, allow_missing_pid=False):
     code = run / 'exit_code'
-    if code.exists() or not abandoned(meta, allow_missing_pid=allow_missing_pid):
+    marker = run / 'verify_pgid.json'
+    if code.exists() and not marker.exists() or not abandoned(meta, allow_missing_pid=allow_missing_pid):
         return meta
     with locked(run):
         current = load(run / 'meta.json')
-        if code.exists() or not abandoned(current, allow_missing_pid=allow_missing_pid):
+        if code.exists() and not marker.exists() or not abandoned(current, allow_missing_pid=allow_missing_pid):
+            return current
+        from task_engines import managed_run, runs_directory
+        managed = managed_run(run, current, runs_directory())
+        if marker.exists() and managed:
+            from task_verify import cleanup_group
+            try:
+                identity = load(marker)
+            except (OSError, ValueError):
+                return current
+            if not cleanup_group(identity):
+                return current
+            marker.unlink(missing_ok=True)
+        if code.exists():
             return current
         reason = 'worker disappeared before writing exit_code'
         empty_result = ''
         if current.get('engine') == 'gemini-app':
             from task_gemini_app_process import cleanup
-            cleanup(run)
+            if managed:
+                cleanup(run)
             empty_result = reason + '\n'
         publish_failure(run, current, reason, empty_result=empty_result)
-    if current.get('notify_command'):
+    if managed and current.get('notify_command'):
         from task_completion import start_sender
-        from task_engines import engine_of, root, runs_directory
-
-        # Read-only commands accept copied run directories. Only managed runs can execute saved commands.
-        if run.resolve().parent == root(runs_directory(), engine_of(current)).resolve():
-            start_sender(run)
+        start_sender(run)
     return current
 
 

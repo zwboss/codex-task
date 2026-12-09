@@ -6,7 +6,7 @@ start reads a prompt file. send accepts text or --message-file. Runs finish
 automatically after their last turn. Sending to a finished run creates a linked
 run on the same thread. wait polls for completion. The worker can also notify the caller.
 watch streams one flushed line per milestone for monitors.
-Codex defaults: gpt-6.2-sol, high effort, never approve interactively, full access.
+Codex defaults: gpt-6.2-astra, high effort, never approve interactively, full access.
 Engines and what each can do: `codex-task engines`; details in docs/engines.md.
 """
 import argparse
@@ -38,7 +38,7 @@ def _default_codex():
 
 CODEX = _default_codex()
 RUNS = runs_directory()
-DEFAULT_MODEL = 'gpt-6.2-sol'
+DEFAULT_MODEL = 'gpt-6.2-astra'
 DEFAULT_EFFORT = 'high'
 
 
@@ -64,21 +64,32 @@ def admit(run, meta):
     gate.mkdir(parents=True, exist_ok=True, mode=0o700)
     with locked(gate):
         conflicts, stale = [], []
+        readonly_verifier = meta.get('readonly') and bool((meta.get('verify_plan') or {}).get('commands'))
+        needs_writer = not meta.get('readonly') or readonly_verifier
+        protected_conflict = False
         for other, m in known_runs():
-            if other == run or (other / 'exit_code').exists() or m.get('admitted') is False:
+            marker = other / 'verify_pgid.json'
+            if (other == run or m.get('admitted') is False and not marker.exists()
+                    or (other / 'exit_code').exists() and not marker.exists()):
                 continue
-            if not m.get('cwd') or m.get('readonly'):
+            other_verifier = m.get('readonly') and bool((m.get('verify_plan') or {}).get('commands'))
+            if not m.get('cwd') or (m.get('readonly') and not other_verifier and not marker.exists()):
                 continue
             other_key = m.get('repo_key') or repo_root(m['cwd'], m) or os.path.realpath(m['cwd'])
             if other_key != key:
                 continue
             if worker_gone(m):
                 recover_run(other, m)
-                stale.append(other.name)
+                if (other / 'exit_code').exists() and not marker.exists():
+                    stale.append(other.name)
+                else:
+                    conflicts.append(other.name)
+                    protected_conflict = protected_conflict or other_verifier or marker.exists()
             else:
                 conflicts.append(other.name)
+                protected_conflict = protected_conflict or other_verifier
         meta['stale_writers'] = stale
-        if conflicts and not (meta['readonly'] or meta['allow_concurrent']):
+        if conflicts and needs_writer and (readonly_verifier or protected_conflict or not meta['allow_concurrent']):
             raise WorkspaceBusy('workspace writer already active: ' + ', '.join(sorted(conflicts)))
         meta['admitted'] = True
         save(run / 'meta.json', meta)
@@ -231,7 +242,12 @@ def start_run(a, *, prepare=None):
     from task_engines import EngineError, choose, require, root as engine_root
     from task_lifecycle import check_name, plan_start, task_lock
     from task_policy import load as load_policy
+    from task_verify import plan
 
+    try:
+        verify_plan = plan(a.verify_cmd, a.verify_timeout)
+    except ValueError as error:
+        sys.exit(f'codex-task: --verify-cmd: {error}')
     policy = load_policy()
     bound = a.role == 'review' and policy['review_model']   # the house names the reviewer
     engine, model = choose(a.engine, a.model or (bound if bound and a.engine in (None, 'codex') else None), DEFAULT_MODEL)
@@ -330,7 +346,7 @@ def start_run(a, *, prepare=None):
         return launch(cwd, prefix + prompt, resume, model, effort, parent, a.label or name, readonly,
                       a.allow_concurrent, prepare=prepare, task=name, role=a.role, confirm=a.confirm,
                       writable=writable, fork=fork, engine=engine, binary=binary, required_model=bound or None,
-                      deep_research=a.deep_research, browser=a.browser)
+                      deep_research=a.deep_research, browser=a.browser, verify_plan=verify_plan)
 
 
 def sandbox_settings(policy, writable, engine='codex'):
@@ -344,7 +360,7 @@ def sandbox_settings(policy, writable, engine='codex'):
 
 def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_concurrent=False, *, prepare=None,
            task=None, role=None, confirm=False, writable=(), fork=None, engine='codex', binary=None, required_model=None,
-           deep_research=False, browser='none'):
+           deep_research=False, browser='none', verify_plan=None):
     import hashlib
     import subprocess
     import uuid
@@ -355,8 +371,10 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     from task_engines import EngineError, root as engine_root
     from task_policy import load as load_policy
     from task_results import publish_failure
+    from task_verify import bind_plan, plan
 
     policy = load_policy()
+    cwd = str(Path(cwd).resolve())
     git_meta = dict(engine=engine, writable_roots=list(writable))
     try:
         git_meta['audit_git'] = trusted_git(cwd, git_meta)
@@ -367,12 +385,13 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
     run = engine_root(RUNS, engine) / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     run.mkdir(parents=True, mode=0o700)
     (run / 'prompt.md').write_bytes(prompt.encode('utf-8'))
-    meta = dict(run=str(run), cwd=cwd, audit_git=git_meta['audit_git'], model=model, effort=effort,
+    meta = dict(run=str(run), run_id=run.name, cwd=cwd, audit_git=git_meta['audit_git'], model=model, effort=effort,
                 resumed_from=resume, forked_from=fork,
                 parent_run=parent, label=label, readonly=readonly, allow_concurrent=allow_concurrent,
                 task=task, role=role, confirm=confirm, repo_key=root or cwd, admitted=False, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                 started_at=datetime.now().isoformat(timespec='seconds'),
-                started_unix=time.time(), git=bool(root), browser=browser, status='starting')
+                started_unix=time.time(), git=bool(root), browser=browser, status='starting',
+                verify_plan_file='verify_plan.json', verify_plan=verify_plan if verify_plan is not None else plan())
     meta.update(notification_fields(policy, os.environ))
     if engine == 'codex':
         cmd = [binary or CODEX, 'app-server', '--listen', 'stdio://',
@@ -398,6 +417,7 @@ def launch(cwd, prompt, resume, model, effort, parent, label, readonly, allow_co
         meta.update(readonly_audit_version=2, readonly_verdict='只读未证实', readonly_violation=None)
     if required_model:
         meta['required_model'] = required_model  # the worker refuses a session the server runs on another model
+    bind_plan(run, meta)
     save(run / 'meta.json', meta)
     log = run / 'codex.log'
     log.touch()
@@ -473,10 +493,22 @@ def elapsed(meta):
     return round(meta.get('ended_unix', time.time()) - meta['started_unix'], 1)
 
 
+def inherited_verify_plan(run, meta):
+    from task_engines import managed_run
+    from task_verify import bound_plan
+
+    if 'verify_plan' in meta and not managed_run(run, meta, RUNS):
+        sys.exit('codex-task: cannot inherit a verification plan from an unmanaged run')
+    try:
+        return bound_plan(run, meta)
+    except (OSError, ValueError, RecursionError) as error:
+        sys.exit(f'codex-task: invalid parent verification plan: {error}')
+
+
 def control(a, *, prepare=None):
     import uuid
 
-    from task_engines import CAPABILITIES, EngineError, engine_of, root
+    from task_engines import CAPABILITIES, EngineError, engine_of, managed_run, root
     from task_watch import worker_gone
     run = control_run(a.run, a.engine)
     meta = run_meta(run)
@@ -498,6 +530,23 @@ def control(a, *, prepare=None):
         mode = a.mode
     with locked(run):
         meta = load(run / 'meta.json')
+        if a.cmd == 'send':
+            parent_plan = inherited_verify_plan(run, meta)
+        if mode == 'stop' and not managed_run(run, meta, RUNS):
+            sys.exit('codex-task: cannot stop an unmanaged run')
+        if (mode == 'stop' and (run / 'closing').exists() and not (run / 'exit_code').exists()
+                and not worker_gone(meta) and (meta.get('verify_plan') or {}).get('commands')):
+            (run / 'verify.stop').touch()
+            marker = run / 'verify_pgid.json'
+            if marker.exists():
+                from task_verify import cleanup_group
+                try:
+                    identity = load(marker)
+                except (OSError, ValueError):
+                    identity = None
+                cleanup_group(identity)
+            print(json.dumps(dict(run=str(run), mode='stop', accepted=True, delivery='verification')), flush=True)
+            return run
         if (run / 'exit_code').exists() or (run / 'closing').exists() or worker_gone(meta):
             path = None
         else:
@@ -517,11 +566,13 @@ def control(a, *, prepare=None):
     if path is None:
         run_meta(run)
         if a.cmd != 'send':
+            if (run / 'verify_pgid.json').exists():
+                sys.exit('verification process group is still active')
             sys.exit('run already finished')
         if not CAPABILITIES[engine]['queue']:
             raise EngineError('UNSUPPORTED', f'a {engine} run cannot be continued: each review round is a new session '
                               '(start another round instead)')
-        deadline = time.monotonic() + 630
+        deadline = time.monotonic() + 630 + (parent_plan['total_timeout_s'] if parent_plan.get('commands') else 0)
         while not (run / 'exit_code').exists():
             run_meta(run)
             if (run / 'exit_code').exists():
@@ -530,6 +581,7 @@ def control(a, *, prepare=None):
                 sys.exit(f'run did not finish closing: {run}')
             time.sleep(.1)
         meta = load(run / 'meta.json')
+        parent_plan = inherited_verify_plan(run, meta)
         if not meta.get('session_id'):
             sys.exit('run has no session id')
         from task_policy import load as load_policy
@@ -543,7 +595,8 @@ def control(a, *, prepare=None):
         from task_lifecycle import plan_send, task_lock
         same = dict(prepare=prepare, writable=meta.get('writable_roots', ()), engine=engine,
                     binary=require(engine, CODEX, RUNS), deep_research=meta.get('deep_research', False),
-                    browser=meta.get('browser', 'none'))
+                    browser=meta.get('browser', 'none'),
+                    verify_plan=dict(parent_plan, source_run=run.name))
         if engine == 'gemini-app':
             same['allow_concurrent'] = meta.get('allow_concurrent', False)
         if not meta.get('task'):
@@ -653,6 +706,8 @@ def wait(a):
 
 def continuations(run):
     for path in sorted(run.parent.glob('*/meta.json')):
+        if path.parent == run:
+            continue
         try:
             parent = load(path).get('parent_run')
         except (OSError, ValueError):
@@ -662,12 +717,21 @@ def continuations(run):
 
 
 def report(a):
-    from task_audit import audit_data, changed_paths, git_bytes
+    from task_audit import audit_data, apply_agent_verdict, changed_paths, git_bytes
 
     run = run_dir(a.run)
     meta = run_meta(run)
-    done = (run / 'exit_code').exists()
     data, before, after = audit_data(run, meta, RUNS)
+    with locked(run):
+        meta = load(run / 'meta.json')
+        try:
+            code = (run / 'exit_code').read_text().strip()
+        except FileNotFoundError:
+            code = None
+        done = code is not None
+        run_status = status(run, meta) if 'status' in meta else (
+            'running' if not done else 'done' if code == '0' else 'failed')
+    apply_agent_verdict(data, meta)
     if meta.get('ended_unix') or not done:
         data['elapsed_seconds'] = elapsed(meta) if 'started_unix' in meta else None
     elif meta.get('started_unix'):
@@ -677,10 +741,8 @@ def report(a):
         meta['resources']['usage'] = usage(meta['resources'])
     if a.cmd == 'report' and not a.full:
         from task_report import summary
-        code = (run / 'exit_code').read_text().strip() if done else None
-        result = run / 'result.md'
-        print(summary(data, meta, before, after, status(run, meta), code, continuations(run),
-                      result.read_text() if result.exists() else '(no result.md)'))
+        output = summary(data, meta, before, after, run_status, code, continuations(run), run)
+        sys.stdout.buffer.write(output.encode('utf-8'))
         return
     if meta.get('readonly'):
         print('!!! ' + data['readonly_verdict'] if data['readonly_violation'] else data['readonly_verdict'])
@@ -692,20 +754,23 @@ def report(a):
     details = {k: meta.get(k) for k in (
         'run', 'cwd', 'session_id', 'reported_model', 'reported_reasoning_effort', 'reported_sandbox',
         'resumed_from', 'forked_from', 'parent_run', 'started_at', 'reason', 'label', 'readonly', 'readonly_verdict',
-        'readonly_violation', 'prompt_sha256', 'first_user_message_sha256')}
+        'readonly_violation', 'prompt_sha256', 'first_user_message_sha256', 'engine_outcome')}
     if meta.get('engine') == 'gemini-app':
         details.update(app_conversation_id=meta.get('app_conversation_id'), deep_research=meta.get('deep_research'),
                        app_stop=meta.get('app_stop'))
     print('== run')
-    print(json.dumps(dict(details, status=status(run, meta)), ensure_ascii=False, indent=1))
+    print(json.dumps(dict(details, status=run_status), ensure_ascii=False, indent=1))
     if 'resources' in meta:
         print('== resources'); print(json.dumps(meta['resources'], ensure_ascii=False, indent=1))
     for child in continuations(run):
         print('continued by:', child)
-    print('done:', done, 'exit_code:', (run / 'exit_code').read_text().strip() if done else None)
+    print('done:', done, 'exit_code:', code)
+    from task_report import verification_lines
+    print('\n'.join(verification_lines(run, full=True)))
     from task_engines import engine_of
     print(f'\n== {engine_of(meta)} final message')
-    print((run / 'result.md').read_text() if (run / 'result.md').exists() else '(no result.md)')
+    result = run / 'result.md'
+    print(result.read_bytes().decode('utf-8', errors='replace') if result.exists() else '(no result.md)')
     if before and after:
         changed = changed_paths(before, after)
         print('\n== working-tree changes since the run started')
@@ -874,7 +939,7 @@ def add_engine_filter(parser, default='codex'):
 
 def engines_command(_):
     from task_engines import describe
-    print(json.dumps(describe(CODEX, RUNS), indent=1))
+    print(json.dumps(describe(CODEX, RUNS, DEFAULT_MODEL), indent=1))
 
 
 def gemini_app_command(a):
@@ -907,6 +972,8 @@ def main(argv=None):
                 'interrupt', 'tasks', 'close', 'sweep', 'engines', 'attest', 'gemini-app')
     selected = argv[0] if argv and argv[0] in commands else None
     if selected is None or selected == 'start':
+        from task_verify import DEFAULT_TIMEOUT
+
         s = sub.add_parser('start', help='start a detached task from a prompt file')
         s.add_argument('--cwd', required=True)
         s.add_argument('--prompt-file', required=True)
@@ -928,6 +995,10 @@ def main(argv=None):
                        help='enable Playwright Chrome extension MCP for this background run (default: none)')
         s.add_argument('--label', help='searchable task label, inherited by send continuations')
         s.add_argument('--readonly', action='store_true', help='declare an audited read-only analysis')
+        s.add_argument('--verify-cmd', action='append', default=[], metavar='COMMAND',
+                       help='host check after successful engine completion (repeatable)')
+        s.add_argument('--verify-timeout', type=positive_int, default=DEFAULT_TIMEOUT, metavar='SECONDS',
+                       help='per-check timeout, in seconds (default: %(default)s)')
         s.add_argument('--add-dir', action='append', metavar='DIR',
                        help='with policy sandbox=workspace-write: also writable, only <ops_root>/<task name>')
         s.add_argument('--confirm', action='store_true',
@@ -944,7 +1015,7 @@ def main(argv=None):
         add_engine_filter(f)
         f.set_defaults(func=find_runs)
     if selected is None or selected == 'template':
-        t = sub.add_parser('template', help='print the five-part trading task template (or --review)')
+        t = sub.add_parser('template', help='print the task or review template')
         t.add_argument('--review', action='store_true', help='print the review brief template')
         t.set_defaults(func=template)
     if selected is None or selected == 'audit':

@@ -58,7 +58,14 @@ class LifecycleTests(Harness):
         first = self.task_start('base', 'instant first', '--new')
         self.wait(first)
         source = self.meta(first)['session_id']
-        forked = self.task_start('side', 'instant question', '--new', '--fork', 'base')
+        self.assertEqual(self.meta(first)['model'], 'gpt-6.2-astra')
+        file = self.base / 'p'
+        file.write_text('instant x')
+        blocked = self.run_cli('start', '--task', 'side', '--new', '--fork', 'base', '--cwd', self.work,
+                               '--prompt-file', file)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('astra 的独立方案要从全新会话开始', blocked.stderr)
+        forked = self.task_start('side', 'instant question', '--new', '--fork', 'base', '--model', 'gpt-6.2-sol')
         self.wait(forked)
         meta = self.meta(forked)
         self.assertEqual(meta['forked_from'], source)
@@ -72,11 +79,10 @@ class LifecycleTests(Harness):
         more = self.task_start('side', 'instant follow-up')
         self.wait(more)
         self.assertEqual(self.meta(more)['resumed_from'], meta['session_id'])
-        file = self.base / 'p'
-        file.write_text('instant x')
         p = self.run_cli('start', '--task', 'base', '--fork', 'side', '--cwd', self.work, '--prompt-file', file)
         self.assertIn('--fork', p.stderr)
-        p = self.run_cli('start', '--task', 'other', '--new', '--fork', 'nosuch', '--cwd', self.work, '--prompt-file', file)
+        p = self.run_cli('start', '--task', 'other', '--new', '--fork', 'nosuch', '--model', 'gpt-6.2-sol',
+                         '--cwd', self.work, '--prompt-file', file)
         self.assertIn('not a task with a work session', p.stderr)
         p = self.run_cli('start', '--task', 'rev', '--new', '--fork', 'base', '--role', 'review', '--readonly',
                          '--cwd', self.work, '--prompt-file', file)

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import conftest  # noqa: F401
-from task_audit import GitError, audit_data, changed_paths, command_rules, new_commits, repo_root, snapshot, trusted_git
+from task_audit import GitError, audit_data, changed_paths, command_rules, new_commits, repo_root, snapshot, summarize, trusted_git
 from task_server import save
 from task_shell import analyze, tokens
 
@@ -96,6 +96,114 @@ class AuditTests(unittest.TestCase):
                 self.assertTrue(command_rules(cmd, self.repo, self.repo))
         for cmd in ('ls', 'git status', 'curl -s https://example.org', 'wget https://example.org'):
             self.assertFalse(command_rules(cmd, self.repo, self.repo), cmd)
+
+    def mcp_events(self, *items):
+        with (self.run / 'events.jsonl').open('w') as stream:
+            for method, item in items:
+                obj = dict(method='item/' + method, params=dict(threadId='thread', turnId='turn', item=item))
+                print(json.dumps(obj), file=stream)
+
+    def test_mcp_readonly_hints_and_errors(self):
+        same = snapshot(self.meta, self.run.parent)
+        for endpoint in ('before', 'after'):
+            save(self.run / f'{endpoint}.json', same)
+        self.meta['readonly_audit_version'] = 2
+        cases = [
+            ({'readOnlyHint': True}, True, False), ({'readOnlyHint': False}, False, None),
+            ({}, None, None), ({'readOnlyHint': 'true'}, None, None),
+            ({'readOnlyHint': True, 'status': 'failed'}, True, None),
+            ({'readOnlyHint': True, 'error': {'code': -32602, 'message': 'secret-token?secret=query'}}, True, None),
+        ]
+        for fields, hint, violation in cases:
+            with self.subTest(fields=fields):
+                start = dict(type='mcpToolCall', id='one', server='example', tool='lookup', status='inProgress')
+                end = dict(type='mcpToolCall', id='one', durationMs=25, completedAtMs=1000,
+                           status='completed', arguments={'secret': 'private-input'}, result='private-output')
+                end.update(fields)
+                self.mcp_events(('started', start), ('completed', end))
+                data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+                self.assertIs(data['readonly_violation'], violation)
+                [call] = data['mcp_calls']
+                self.assertEqual(call['ref'], '#M1')
+                self.assertEqual((call['thread_id'], call['server'], call['tool']), ('thread', 'example', 'lookup'))
+                self.assertIs(call['read_only_hint'], hint)
+                self.assertEqual(call['effect'], 'read' if violation is False else 'unknown')
+                self.assertEqual(call['duration_ms'], 25)
+                self.assertIsNotNone(call['time'])
+                if fields.get('error'):
+                    self.assertEqual(call['error_summary'], 'invalid params')
+                for secret in ('private-input', 'private-output', 'secret-token', 'secret=query'):
+                    self.assertNotIn(secret, json.dumps(call))
+
+        (self.repo / 'changed').touch()
+        save(self.run / 'after.json', snapshot(self.meta, self.run.parent))
+        data, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertIs(data['readonly_violation'], True)
+
+    def test_mcp_concurrent_anonymous_calls_do_not_create_false_pairing(self):
+        start = dict(type='mcpToolCall', server='example', tool='lookup', status='inProgress')
+        end = dict(start, status='completed', readOnlyHint=True)
+        distinct = dict(start, tool='other')
+        self.mcp_events(('started', start), ('started', distinct), ('started', start),
+                        ('completed', end), ('completed', end),
+                        ('completed', dict(end, tool='other')), ('completed', dict(
+                            type='commandExecution', command='git push', exitCode=1)))
+        data = summarize(self.run, self.meta)
+        calls = data['mcp_calls']
+        self.assertEqual([c['ref'] for c in calls], [f'#M{i}' for i in range(1, 6)])
+        self.assertEqual([c['effect'] for c in calls], ['unknown', 'read', 'unknown', 'unknown', 'unknown'])
+        self.assertTrue(all(c['item_id'] is None for c in calls))
+        self.assertEqual(len(data['commands']), 1)
+        self.assertIn('git push', data['commands'][0]['rules'])
+
+    def test_anonymous_completion_after_a_new_start_stays_unpaired(self):
+        start = dict(type='mcpToolCall', server='example', tool='lookup', status='inProgress')
+        end = dict(start, status='completed', readOnlyHint=True)
+        self.mcp_events(('started', start), ('started', start), ('completed', end),
+                        ('started', start), ('completed', end))
+        calls = summarize(self.run, self.meta)['mcp_calls']
+        self.assertEqual([c['ref'] for c in calls], [f'#M{i}' for i in range(1, 6)])
+        self.assertEqual([c['status'] for c in calls],
+                         ['inProgress', 'inProgress', 'completed', 'inProgress', 'completed'])
+        self.assertTrue(all(c['effect'] == 'unknown' and c['possible_write'] for c in calls))
+
+    def test_live_query_prefers_agent_verdict_published_before_host_check(self):
+        same = snapshot(self.meta, self.run.parent)
+        for endpoint in ('before', 'after'):
+            save(self.run / f'{endpoint}.json', same)
+        self.mcp_events(('completed', dict(type='mcpToolCall', status='completed')))
+        self.meta.update(readonly_audit_version=2, readonly_violation=False, readonly_verdict='只读通过',
+                         engine_outcome={'status': 'done', 'exit_code': 0})
+        computed, _, _ = audit_data(self.run, self.meta, self.run.parent, finalizing=True)
+        self.assertIsNone(computed['readonly_violation'])
+        queried, _, _ = audit_data(self.run, self.meta, self.run.parent)
+        self.assertIs(queried['readonly_violation'], False)
+        self.assertEqual(queried['readonly_verdict'], '只读通过')
+
+    def test_report_reloads_metadata_when_it_sees_terminal_marker(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        import codex_task
+
+        (self.run / 'exit_code').write_text('1\n')
+        save(self.run / 'meta.json', dict(self.meta, status='failed', reason='host check failed'))
+        stale = dict(self.meta, status='running')
+        output = io.StringIO()
+        with patch.object(codex_task, 'run_meta', return_value=stale), contextlib.redirect_stdout(output):
+            codex_task.report(SimpleNamespace(run=str(self.run), cmd='report', full=True))
+        self.assertIn('"status": "failed"', output.getvalue())
+        self.assertIn('"reason": "host check failed"', output.getvalue())
+
+    def test_uncertain_mcp_invalidates_recorded_shell_sources(self):
+        def command(text):
+            return 'completed', dict(type='commandExecution', command=text, exitCode=0)
+
+        for hint, expected in [(False, 'unknown'), (True, 'read')]:
+            self.mcp_events(command("cat > example.py <<'PY'\nfrom pathlib import Path\nPath('x').read_text()\nPY"),
+                            ('completed', dict(type='mcpToolCall', status='completed', readOnlyHint=hint)),
+                            command('python3 example.py'))
+            self.assertEqual(summarize(self.run, self.meta)['commands'][-1]['effect'], expected)
 
     def test_frozen_git_deltas_commands_and_usage(self):
         file = self.repo / 'tracked'

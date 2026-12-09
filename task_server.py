@@ -380,6 +380,8 @@ def monitor_memory(directory, events, stop):
 
 def worker(run, admit, finish_snapshot):
     from task_completion import start_sender
+    from task_results import write_brief
+    from task_verify import bound_plan, verify
 
     with locked(run):
         meta = load(run / 'meta.json')
@@ -395,7 +397,11 @@ def worker(run, admit, finish_snapshot):
     stop_monitor = threading.Event()
     code, reason = 1, 'startup failed'
     failure_status = 'failed'
+    declared = None
+    requested = False
     try:
+        declared = bound_plan(run, meta)
+        requested = bool(declared['commands'])
         if 'resources' in meta:
             from task_resources import observe
             observe(meta['resources'])
@@ -432,6 +438,8 @@ def worker(run, admit, finish_snapshot):
         reason = str(error)
         traceback.print_exc()
     finally:
+        with locked(run):
+            (run / 'closing').touch()
         if proc:
             with contextlib.suppress(BrokenPipeError):
                 proc.stdin.close()
@@ -440,6 +448,8 @@ def worker(run, admit, finish_snapshot):
                 if rc and not code:
                     code, reason = 1, f'app-server exited with code {rc}'
             except subprocess.TimeoutExpired:
+                if requested and not code:
+                    code, reason = 1, 'app-server did not exit after completion'
                 proc.terminate()
                 try:
                     proc.wait(timeout=3)
@@ -448,10 +458,17 @@ def worker(run, admit, finish_snapshot):
                     proc.wait()
         if server and server.reader:
             server.reader.join(timeout=3)
+        if stop_error := meta.get('app_stop_error'):
+            if not reason or stop_error not in reason:
+                reason = f'{reason}; {stop_error}' if reason else stop_error
+            code = 1
+        meta['engine_outcome'] = dict(status=failure_status if code else 'done', exit_code=code, reason=reason)
 
+        snapshot_finished = False
         if (run / 'before.json').exists():
             try:
                 finish_snapshot(run, meta)
+                snapshot_finished = (run / 'after.json').is_file()
             except Exception as error:
                 traceback.print_exc()
                 code, reason = 1, f'final snapshot failed: {error}'
@@ -460,22 +477,38 @@ def worker(run, admit, finish_snapshot):
             monitor.join()
         if events:
             events.close()
-        if meta.get('readonly'):
+        if requested and not snapshot_finished and not code:
+            code, reason = 1, 'final snapshot unavailable'
+        if meta.get('readonly') or requested:
             from task_audit import audit_data
             try:
                 audit, _, _ = audit_data(run, meta, run.parent, finalizing=True)
-                meta.update(readonly_violation=audit['readonly_violation'], readonly_verdict=audit['readonly_verdict'])
+                if meta.get('readonly'):
+                    meta.update(readonly_violation=audit['readonly_violation'], readonly_verdict=audit['readonly_verdict'])
             except Exception as error:
                 traceback.print_exc()
-                code, reason = 1, f'final readonly audit failed: {error}'
+                code, reason = 1, f'final audit failed: {error}'
+        atomic(run / 'result.md', server.last if server else '')
+        try:
+            # Publish the agent verdict before host checks can change audit inputs.
+            with locked(run):
+                save(run / 'meta.json', meta)
+            if declared is not None:
+                receipt = verify(run, meta, eligible=code == 0 and snapshot_finished)
+                meta['verification'] = receipt
+                if receipt['status'] == 'failed':
+                    code, reason = 1, f"verification failed ({receipt['passed']}/{receipt['total']} passed)"
+        except Exception as error:
+            traceback.print_exc()
+            if not code:
+                code, reason = 1, f'verification failed ({type(error).__name__})'
+        try:
+            write_brief(run)
+        except (OSError, ValueError):
+            traceback.print_exc()
         if 'resources' in meta:
             from task_resources import usage
             meta['resources']['usage'] = usage(meta['resources'])
-        if stop_error := meta.get('app_stop_error'):
-            if not reason or stop_error not in reason:
-                reason = f'{reason}; {stop_error}' if reason else stop_error
-            code = 1
-        atomic(run / 'result.md', server.last if server else '')
         with locked(run):
             publish_terminal(run, meta, failure_status if code else 'done', reason, code,
                              thread_lock=server and server.thread_lock)

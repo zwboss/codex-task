@@ -1,6 +1,7 @@
 """Workspace snapshots and evidence used by both report and audit."""
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -344,6 +345,89 @@ def records(path, skip=SKIP_DELTA):
         yield view(obj)
 
 
+MCP_NAME = re.compile(r'^[A-Za-z0-9_.:-]{1,120}\Z')
+MCP_STATUSES = {'completed', 'failed', 'cancelled', 'canceled', 'inProgress', 'in_progress', 'interrupted'}
+
+
+def mcp_error(error):
+    # Error messages can echo arguments, credentials, URLs and tool output.
+    code = error.get('code') if isinstance(error, dict) else None
+    categories = {-32700: 'parse error', -32600: 'invalid request', -32601: 'method not found',
+                  -32602: 'invalid params', -32603: 'internal error'}
+    return categories.get(code, 'tool error') if type(code) is int else 'tool error'
+
+
+class McpCalls:
+    def __init__(self):
+        self.calls = []
+        self.by_id = {}
+        self.anonymous = {}
+
+    def observe(self, thread, turn, item, method, seq, stamp):
+        item_id = item.get('id')
+        item_id = item_id if isinstance(item_id, str) and item_id else None
+        server, tool = (item.get(name) for name in ('server', 'tool'))
+        server = server if isinstance(server, str) and MCP_NAME.match(server) else None
+        tool = tool if isinstance(tool, str) and MCP_NAME.match(tool) else None
+        completed = method == 'item/completed'
+        scope = (thread, turn)
+        key = (*scope, item_id)
+        index = self.by_id.get(key) if item_id is not None else None
+        signature = server, tool
+        ambiguous = False
+        if item_id is None and completed:
+            candidates = self.anonymous.get(scope, {})
+            matches = [(s, t) for s, t in candidates
+                       if (s is None or server is None or s == server) and (t is None or tool is None or t == tool)]
+            if len(matches) == 1 and candidates[matches[0]] is not None:
+                index = candidates.pop(matches[0])
+            elif matches:
+                # With no call ID, these signatures remain ambiguous for this turn.
+                ambiguous = True
+                for match in matches:
+                    candidates[match] = None
+        if index is None:
+            index = len(self.calls)
+            self.calls.append((seq, float('inf'), dict(ref=f'#M{index + 1}', item_id=item_id, thread_id=thread,
+                                                       server=None, tool=None, read_only_hint=None,
+                                                       error_summary=None, duration_ms=None)))
+            if item_id is not None:
+                self.by_id[key] = index
+            elif not completed:
+                candidates = self.anonymous.setdefault(scope, {})
+                candidates[signature] = None if signature in candidates else index
+        start, end, call = self.calls[index]
+        if completed:
+            end = seq
+        for name, value in (('server', server), ('tool', tool)):
+            if value is not None:
+                call[name] = value
+        annotations = item.get('annotations')
+        if 'readOnlyHint' in item or isinstance(annotations, dict) and 'readOnlyHint' in annotations:
+            hint = item['readOnlyHint'] if 'readOnlyHint' in item else annotations['readOnlyHint']
+            call['read_only_hint'] = hint if type(hint) is bool else None
+        if item.get('error') is not None:
+            call['error_summary'] = mcp_error(item['error'])
+        elif isinstance(item.get('result'), dict) and item['result'].get('isError') is True:
+            call['error_summary'] = 'tool error'
+        status = item.get('status')
+        status = status if isinstance(status, str) and status in MCP_STATUSES else 'unknown'
+        if status == 'completed' and not completed:
+            status = 'in_progress'
+        ms = item.get('completedAtMs' if completed else 'startedAtMs')
+        try:
+            call['time'] = iso(ms / 1000 if type(ms) in (int, float) else stamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            call['time'] = None
+        duration = item.get('durationMs')
+        if type(duration) in (int, float) and 0 <= duration < float('inf'):
+            call['duration_ms'] = duration
+        effect = ('read' if completed and not ambiguous and status == 'completed' and call['error_summary'] is None
+                  and call['read_only_hint'] is True else 'unknown')
+        call.update(status=status, effect=effect, possible_write=effect != 'read')
+        self.calls[index] = start, end, call
+
+
 def target_receipts(output):
     """Retain compact target evidence emitted by systemd-run and git commit."""
     units, branches = {}, {}
@@ -383,6 +467,7 @@ def summarize(run, meta):
     from task_sources import Sources
     sources = Sources(meta.get("started_unix"))
     pending = {}
+    mcp = McpCalls()
     anonymous = {}
     periods = {}
     seen_turns = set()
@@ -391,7 +476,7 @@ def summarize(run, meta):
     for seq, obj in enumerate(records(run / 'events.jsonl')):
         p = obj.get('params', {})
         own_thread = p.get('threadId') in (None, meta.get('session_id')) or not meta.get('session_id')
-        method, item = obj.get('method'), p.get('item', {})
+        method, item = obj.get('method'), p.get('item') or {}
         turn = p.get('turnId') or p.get('turn', {}).get('id')
         if own_thread and method in ('turn/started', 'turn/completed') and turn and turn not in seen_turns:
             seen_turns.add(turn)
@@ -405,6 +490,9 @@ def summarize(run, meta):
                 elif last is not None and turn == turns[0]:
                     first_base = thread_total - last
             totals[turn or (turns[-1] if turns else None)] = thread_total
+        if method in ('item/started', 'item/completed') and item.get('type') == 'mcpToolCall':
+            mcp.observe(p.get('threadId'), turn, item, method, seq, obj.get('_recorded_unix'))
+            continue
         if method not in ('item/started', 'item/completed') or item.get('type') not in (
             'commandExecution',
             'fileChange',
@@ -445,15 +533,22 @@ def summarize(run, meta):
         pending[key] = item, (p.get('threadId'), method, obj.get('_recorded_unix'))
     latest_end = -1
     logged_targets = {}
-    following = iter(periods.values())
+    # Put uncertain MCP intervals on the same timeline as shell source evidence.
+    timeline = [(start, end, key) for key, (start, end) in periods.items()]
+    timeline.extend((start, end, None) for start, end, call in mcp.calls if call['possible_write'])
+    timeline.sort(key=lambda period: period[0])
+    following = iter(timeline)
     next(following, None)
-    for key, (item, (thread, method, stamp)) in pending.items():
-        start, end = periods[key]
+    for start, end, key in timeline:
         next_start = next(following, (float('inf'),))[0]
         overlaps = start < latest_end or next_start < end
         latest_end = max(latest_end, end)
-        if overlaps:
+        if overlaps or key is None:
             sources.forget(None)
+        if key is None:
+            logged_targets.clear()
+            continue
+        item, (thread, method, stamp) = pending[key]
         cwd = item.get('cwd') or meta.get('cwd', '.')
         receipts = item.get('target_receipts', {})
         read_logs = {} if receipts.get('resource_unit') or receipts.get('units') else None
@@ -557,6 +652,7 @@ def summarize(run, meta):
             )
     return dict(
         commands=list(commands.values()),
+        mcp_calls=[call for _, _, call in mcp.calls],
         confirmed_write_paths=sorted(confirmed_paths),
         event_file_changes=sorted(changed),
         event_workspace_paths=sorted(event_paths),
@@ -570,6 +666,13 @@ def summarize(run, meta):
         ),
         limitations=limits,
     )
+
+
+def apply_agent_verdict(data, meta):
+    # Host checks can change the disk evidence that static analysis consults.
+    if (meta.get('readonly') and meta.get('engine_outcome')
+            and meta.get('readonly_verdict') in ('越界', '只读通过', '只读未证实')):
+        data.update(readonly_violation=meta.get('readonly_violation'), readonly_verdict=meta['readonly_verdict'])
 
 
 def audit_data(run, meta, runs, *, finalizing=False):
@@ -615,7 +718,8 @@ def audit_data(run, meta, runs, *, finalizing=False):
                or data.get('new_commits') or any(v['before'] != v['after'] for v in data['git'].values()))
     data['readonly_violation'] = bool(meta.get('readonly') and changes)
     if meta.get('readonly'):
-        if not changes and (data['limitations'] or any(c['possible_write'] for c in data['commands'])):
+        if not changes and (data['limitations'] or any(c['possible_write'] for c in data['commands'])
+                            or any(c['possible_write'] for c in data['mcp_calls'])):
             data['readonly_violation'] = None
         for phase, snap in (('before', before), ('after', after), ('current_observation', now)):
             coverage = (snap or {}).get('ignored_snapshot') or meta.get('ignored_snapshot', {}).get(phase)
@@ -629,6 +733,8 @@ def audit_data(run, meta, runs, *, finalizing=False):
                     f"忽略文件快照已降级（{phase}）：{coverage['reason']}；忽略文件覆盖范围为空，"
                     "该部分越界判定为未知。")
         data['readonly_verdict'] = {True: '越界', False: '只读通过', None: '只读未证实'}[data['readonly_violation']]
+        if not finalizing:
+            apply_agent_verdict(data, meta)
         if meta.get('readonly_audit_version') != 2:
             data['limitations'].insert(0, '旧记录按新版三档只读规则重算。')
     return data, before, after

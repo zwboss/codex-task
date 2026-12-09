@@ -167,6 +167,7 @@ class ClaudeTests(Harness):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIn('UNSUPPORTED', p.stderr)
         engines = json.loads(self.run_cli('engines').stdout)
+        self.assertEqual(engines['codex']['default_model'], 'gpt-6.2-astra')
         self.assertEqual(engines['claude']['capabilities']['roles'], ['review'])
         self.assertTrue(engines['claude']['capabilities']['attest'])
         self.assertFalse(engines['gemini']['capabilities']['attest'])

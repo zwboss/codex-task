@@ -35,7 +35,7 @@ codex-task start --task fix-login --new --cwd ~/code/myrepo --prompt-file task.m
 codex-task progress "$run"           # 最近的命令、改动、消息
 codex-task send "$run" '顺便补一个测试'   # 运行中插话；结束后发送则续一轮
 codex-task wait "$run" --timeout 540
-codex-task report "$run"             # 摘要：结果、改动、需关注的命令；--full 看全部
+codex-task report "$run"             # 摘要最多 8 KiB，--full 查看完整报告
 
 # 4. 同一任务的下一轮：不加 --new，自动接着上一个会话
 codex-task start --task fix-login --cwd ~/code/myrepo --prompt-file next.md
@@ -61,10 +61,14 @@ codex-task sweep --apply             # 回收失联运行，归档已结束的�
 - 同一任务同时只能有一个写运行，有运行中的就用 `send`。同一个 git 工作树同时也只接一个写运行；只读分析加 `--readonly` 可以并行。
 - 在 Codex 任务内部不能再启动或操控别的任务。
 - `--fork` 只用于新建的工作任务：审查每轮都是全新会话；策略里指定的独立方案模型也不能分叉。
-- 默认模型 `gpt-6.2-sol`、推理强度 `high`，可用 `--model`、`--effort` 改（Gemini 的默认模型见 `codex-task engines`）。
+- 默认模型 `gpt-6.2-astra`、推理强度 `high`，可用 `--model`、`--effort` 改（Gemini 的默认模型见 `codex-task engines`）。
 - Gemini 只读、不能分叉、运行中不能插话（用 `--queue` 或 `--interrupt`）；Claude 只做 `--role review --readonly`，每轮都是全新会话，不能续接、插话或分叉；做不到的事明确拒绝（`UNSUPPORTED`，退出码 2），没装它的 CLI 报 `ENGINE_NOT_FOUND`（退出码 3），都不影响 Codex。
 
 后台任务需要操作 Chrome 时，可在 `start` 加 `--browser chrome`。该选项会为本次运行启用已在 `~/.codex/config.toml` 登记的 `playwright-extension` MCP 服务，通过 Playwright Chrome 扩展免弹窗连接本机日常 Chrome。`--browser` 默认为 `none`。用 `send` 续跑已结束的运行时会继承原运行的浏览器模式。
+
+发起方可以在 `start` 中声明宿主验真命令，例如 `--verify-cmd 'python3 -m unittest discover -s tests -q'`。最多声明 16 条，单条默认限时 120 秒，可用 `--verify-timeout` 调整。宿主在引擎成功退出并完成代理审计后才运行这些命令，总时限为 600 秒。任一检查失败会让运行以退出码 `1` 结束。带验真的只读任务与同工作区写任务互斥，直到验真结束。`send` 从本机受管运行目录继承验真计划。
+
+默认 `report` 的整个输出最多 8 KiB，包含运行状态、只读结论、宿主验真、MCP 调用摘要和最终答复简报。`report --full` 展示完整答复、审计和验真日志路径，完整答复也可直接从 `result.md` 读取。MCP 调用只有在完成、无错误且 `readOnlyHint` 明确为布尔值 `true` 时才按读取处理。
 
 其他子命令（`find`、`list`、`watch`、`audit`、`attest`、`stop`、`interrupt`、`engines`）见 `codex-task <子命令> --help`；运行机制、审计规则和资源限制的细节见 [docs/internals.md](docs/internals.md)，各引擎的能力差别、Gemini 和 Claude 怎么保证只读、做不到的功能怎么拒绝见 [docs/engines.md](docs/engines.md)。
 
@@ -135,6 +139,7 @@ agy-task report "$run"
 | `task_template` | `codex-task template` 打印这份模板 |
 | `notify_command` | 运行结束时执行的可选 argv 模板 |
 | `notify_origin_env` | 启动时按顺序读取的发起方环境变量名，取第一个非空值 |
+| `trusted_command_wrappers` | 受信任包装器的解释器、脚本及载荷格式。审计可静态解包一层并判断内层命令的效果。配置示例见 [内部机制](docs/internals.md#受信任的命令包装器) |
 
 把下面两项加到用户策略文件，并在调用 `start` 或发起新一轮的 `send` 之前设置 `TASK_NOTIFY_ORIGIN`。示例中的 `notify-run` 由用户提供，接收发起方标识、运行 ID、任务名、终态和结论首行。
 

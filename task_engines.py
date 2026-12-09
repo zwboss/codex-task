@@ -51,6 +51,14 @@ def roots(runs, which):
     return [root(runs, e) for e in (ENGINES if which == 'all' else (which,))]
 
 
+def managed_run(run, meta, runs):
+    parent = run.resolve().parent
+    for engine in ENGINES:
+        if parent == root(runs, engine).resolve():
+            return meta.get('engine', 'codex') == engine
+    return False
+
+
 def default_model(engine, default_codex_model):
     if engine == 'gemini':
         from task_gemini import DEFAULT_MODEL
@@ -122,14 +130,15 @@ def require(engine, codex_binary, runs=None):
     return path
 
 
-def describe(codex_binary, runs):
+def describe(codex_binary, runs, default_codex_model):
     """Capabilities and local availability, without a login probe."""
     from gemini_app_bridge import available, socket_path
 
     socket = socket_path(runs)
     found = dict(codex=codex_binary if os.access(codex_binary, os.X_OK) else None, gemini=agy_binary(),
                  claude=claude_binary(), **{'gemini-app': str(socket) if available(socket) else None})
-    return {e: dict(capabilities=CAPABILITIES[e], binary=found[e], default_model=default_model(e, None)) for e in ENGINES}
+    return {e: dict(capabilities=CAPABILITIES[e], binary=found[e], default_model=default_model(e, default_codex_model))
+            for e in ENGINES}
 
 
 def view(obj):

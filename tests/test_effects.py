@@ -218,6 +218,48 @@ class EffectTests(unittest.TestCase):
         self.assertIn(('cp', 'unknown', 'unknown'), self.hits('cd "$DEST" && cp a b'))
         self.assertIn(('mkdir', 'write', 'local-other'), self.hits('mkdir /etc/a /tmp/b'))
 
+    def test_sed_expressions_and_rg_arguments(self):
+        reads = (
+            "sed -n '1,50p' input.txt",
+            "sed -n -e '10p' input.txt",
+            "rg -n -g '*.py' -t py -e pattern --hidden --no-heading .",
+            "rg --files --glob '*.py'",
+            "rg --files --glob='*.py'",
+            'rg -iSFnwlcq -A 2 -B3 -C4 pattern .',
+            "rg --line-number --regexp pattern .",
+            "rg -- pattern --pre=literal",
+        )
+        for cmd in reads:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(any(effect != 'read' for _, effect, _ in self.hits(cmd)))
+        writes = (
+            "sed -n 'w /tmp/written' input.txt",
+            "sed -n -e '2,8W /tmp/written' input.txt",
+            "sed -n 's/a/b/w /tmp/written' input.txt",
+        )
+        for cmd in writes:
+            with self.subTest(cmd=cmd):
+                self.assertIn(('sed', 'write', 'temp'), self.hits(cmd))
+        self.assertIn(('redirect', 'write', 'project'), self.hits('rg -n pattern > output.txt'))
+        for cmd in (
+            'sed -f script.sed input.txt',
+            "sed -e 'e command' input.txt",
+            "sed -e 's/a/b/e' input.txt",
+            "sed 's/a/b/' input.txt",
+            'rg --pre helper pattern .',
+            'rg --pre=helper pattern .',
+            "rg --pre-glob '*.gz' pattern .",
+            'rg --hostname-bin helper pattern .',
+            'rg --unknown-option helper pattern .',
+            'rg "$FLAGS" pattern .',
+            'ARG=--pre; rg "$ARG" helper pattern .',
+            "ARG='-ew /tmp/written'; sed -n 1p \"$ARG\" input.txt",
+            'env -S "rg -n pattern ."',
+            '/usr/bin/env NAME=value sed -n 1p input.txt',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(any(effect == 'unknown' for _, effect, _ in self.hits(cmd)))
+
     def test_redirect_fd_flags_and_quoted_literals(self):
         self.assertEqual(self.hits('cp a /etc/out 2>/dev/null'), {('cp', 'write', 'local-other')})
         self.assertFalse(self.hits('git show HEAD:a > /dev/stdout; ls 2> /dev/stderr'))
@@ -290,18 +332,20 @@ class EffectTests(unittest.TestCase):
                     print(json.dumps(dict(method='item/completed', params=dict(item=item))), file=out)
             data, b, a = audit_data(run, m, run.parent)
             final = '答' * 2100
-            text = summary(data, m, b, a, 'done', '0', [], final)
+            (run / 'result.md').write_text(final)
+            text = summary(data, m, b, a, 'done', '0', [], run)
             self.assertEqual(len(data['commands']), len(commands))
-            self.assertGreater(len(text.encode()), 10000)
-            self.assertTrue(text.endswith(final))
+            self.assertLessEqual(len(text.encode()), 8192)
+            self.assertIn('省略', text)
+            self.assertIn('全文见 `result.md`', text)
             self.assertIn('root login read remote:prod-root', text)
             self.assertTrue(text.startswith('需关注 21 / 远端未判定 0 / 本地未判定 0 / 预期内写入 0 / 只读 1'))
             for field in ('status=done', 'exit_code=0', 'elapsed_seconds=', 'tokens(run/thread/last)=',
                           'readonly_violation=False', 'new_commits=unknown', 'head=unknown'):
                 self.assertIn(field, text.splitlines()[1])
-            self.assertEqual(text.splitlines()[2], '需关注')
             for n in range(3, 23):
-                self.assertIn(f'#{n} cp write local-other (/etc/f) | chmod write local-other (/etc/f；条件执行) exit=3 ', text)
+                self.assertIn(f'#{n} cp write local-other (/etc/f) | chmod write local-other (/etc/f；条件执行) exit=3 ',
+                              text)
 
     def test_worker_allowlist(self):
         keep = (
