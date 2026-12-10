@@ -301,7 +301,7 @@ def start_run(a, *, prepare=None):
         # independent design is not a review: it runs with --readonly and without --role review.
         sys.exit(f"codex-task: 审查一律用 Codex 的 {bound}（策略 review_model），不接受 {engine} 的 {model or '默认模型'}；"
                  '去掉 --engine 和 --model、保留 --readonly 即可。独立方案不是审查：用 --readonly，不加 --role review')
-    if engine == 'codex' and policy['design_model'] and policy['design_model'] in model:
+    if engine == 'codex' and a.role != 'review' and policy['design_model'] and policy['design_model'] in model:
         # An independent design sees only the user's words and background, never the caller's draft.
         found = [w for w in policy['draft_markers'] if w in prompt]
         if found:

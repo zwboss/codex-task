@@ -229,6 +229,31 @@ class ClaudeTests(Harness):
         self.wait(run)
         return run
 
+    def test_review_on_design_model_skips_draft_markers_while_non_review_blocks(self):
+        self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
+        policy = Path(self.env['CODEX_TASK_POLICY'])
+        policy.write_text(json.dumps(dict(
+            review_phrases=[RULE.strip()],
+            review_model='gpt-6.2-astra',
+            design_model='astra',
+            draft_markers=['我的方案', '初步方案如下'],
+        )))
+        draft_prompt = 'instant review of 我的方案 与 初步方案如下' + RULE
+        # --role review --model gpt-6.2-astra must NOT be blocked by draft_markers
+        p_rev = self.run_cli('start', '--task', 'rev-astra', '--new', '--role', 'review', '--readonly',
+                             '--model', 'gpt-6.2-astra', '--cwd', self.work,
+                             '--prompt-file', self.prompt_file(draft_prompt))
+        self.assertEqual(p_rev.returncode, 0, p_rev.stderr)
+        run = Path(json.loads(p_rev.stdout.splitlines()[0])['run'])
+        self.wait(run)
+        self.assertEqual(self.attest(run)['model'], 'gpt-6.2-astra')
+        # Non-review (independent design) on design_model STILL blocks draft_markers
+        p_des = self.run_cli('start', '--task', 'des-astra', '--new', '--readonly',
+                             '--model', 'gpt-6.2-astra', '--cwd', self.work,
+                             '--prompt-file', self.prompt_file('instant design: 我的方案'))
+        self.assertNotEqual(p_des.returncode, 0, p_des.stdout)
+        self.assertIn('我的方案', p_des.stderr)
+
     def test_a_missing_login_says_so(self):
         run = self.review('nolog', 'auth', started=False, code=1)
         self.assertIn('AUTH_REQUIRED', self.meta(run)['reason'])
