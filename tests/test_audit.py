@@ -1,16 +1,131 @@
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import socket
+import stat
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import conftest  # noqa: F401
-from task_audit import GitError, audit_data, changed_paths, command_rules, new_commits, repo_root, snapshot, summarize, trusted_git
+from task_audit import GitError, audit_data, changed_paths, command_rules, file_state, new_commits, repo_root, snapshot, summarize, trusted_git
 from task_server import save
 from task_shell import analyze, tokens
+
+
+class PlainSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        # Keep the bound socket path below the AF_UNIX platform limit.
+        temp = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.meta = dict(git=False, cwd=str(self.root), readonly=True)
+
+    def snapshot(self):
+        return snapshot(self.meta, self.root / 'runs')
+
+    def test_files_links_and_special_entries(self):
+        regular = self.root / 'regular'
+        regular.write_bytes(b'content')
+        directory = self.root / 'directory'
+        directory.mkdir()
+        expected = {'regular': dict(status='??', sha256=hashlib.sha256(b'content').hexdigest(),
+                                    mode=stat.S_IMODE(regular.stat().st_mode))}
+        for name, target in [('link', 'regular'), ('dir-link', 'directory'), ('dangling', 'absent')]:
+            (self.root / name).symlink_to(target)
+            expected[name] = dict(status='??', sha256=None, symlink=target,
+                                  mode=stat.S_IMODE((self.root / name).lstat().st_mode))
+        before = self.snapshot()
+        self.assertEqual(before, dict(head='', files=expected))
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(self.root / 'socket'))
+            os.mkfifo(self.root / 'fifo')
+            after = self.snapshot()
+        self.assertEqual(after['skipped'], 2)
+        self.assertEqual(after['files'], expected)
+        self.assertEqual(changed_paths(before, after), [])
+
+    def test_unreadable_directory_and_file(self):
+        directory = self.root / 'private'
+        directory.mkdir()
+        (directory / 'child').touch()
+        locked = self.root / 'locked'
+        locked.touch()
+        normal = self.root / 'normal'
+        normal.touch()
+        before = self.snapshot()
+        for path in (directory, locked):
+            self.addCleanup(path.chmod, stat.S_IMODE(path.stat().st_mode))
+            path.chmod(0o000)
+        if os.access(locked, os.R_OK) or os.access(directory, os.R_OK):
+            self.skipTest('process can read mode-000 entries')
+        partial = self.snapshot()
+        self.assertEqual(partial['skipped'], 2)
+        self.assertEqual(set(partial['files']), {'normal'})
+        self.assertEqual(changed_paths(before, partial), [])
+        self.assertEqual(changed_paths(partial, before), [])
+        normal.write_text('changed')
+        self.assertEqual(changed_paths(before, self.snapshot()), ['normal'])
+
+    def test_file_disappears_while_hashing(self):
+        path = self.root / 'vanishing'
+        path.touch()
+        before = self.snapshot()
+        with patch('builtins.open', side_effect=FileNotFoundError):
+            partial = self.snapshot()
+            self.assertEqual(file_state(path, ' M'), dict(status=' M', sha256=None))
+        self.assertEqual(partial['files'], {})
+        self.assertEqual(partial['skipped'], 1)
+        self.assertEqual(changed_paths(before, partial), [])
+        path.unlink()
+        after = self.snapshot()
+        self.assertEqual(changed_paths(partial, after), [])
+        self.assertEqual(changed_paths(before, after), ['vanishing'])
+        run = self.root / 'runs/test'
+        run.mkdir(parents=True)
+        save(run / 'before.json', before)
+        save(run / 'after.json', partial)
+        (run / 'events.jsonl').touch()
+        data, _, _ = audit_data(run, self.meta, run.parent)
+        self.assertEqual(data['workspace_changes'], [])
+        self.assertIsNone(data['readonly_violation'])
+
+    def test_link_errors_skip_entries(self):
+        (self.root / 'child').mkdir()
+        (self.root / 'child/file').touch()
+        link = self.root / 'link'
+        link.symlink_to('missing')
+        with patch.object(Path, 'is_symlink', side_effect=OSError), patch('os.readlink', side_effect=PermissionError):
+            result = self.snapshot()
+            self.assertEqual(file_state(link, '??'), dict(status='??', sha256=None))
+        self.assertEqual(result['skipped'], 2)
+        self.assertEqual(result['files'], {})
+
+    def test_device_entries_are_never_opened(self):
+        path = self.root / 'device'
+        path.touch()
+        for kind in (stat.S_IFBLK, stat.S_IFCHR):
+            with self.subTest(kind=kind), patch.object(Path, 'lstat') as lstat:
+                lstat.return_value.st_mode = kind | 0o600
+                with patch('builtins.open', side_effect=AssertionError('opened device')):
+                    self.assertEqual(self.snapshot(), dict(head='', files={}, skipped=1))
+                    self.assertEqual(file_state(path, ' M'), dict(status=' M', sha256=None, mode=0o600))
+
+    def test_missing_root_raises(self):
+        self.meta['cwd'] = str(self.root / 'missing')
+        with self.assertRaises(FileNotFoundError):
+            self.snapshot()
+
+    def test_unreadable_root_raises(self):
+        self.addCleanup(self.root.chmod, stat.S_IMODE(self.root.stat().st_mode))
+        self.root.chmod(0o000)
+        if os.access(self.root, os.R_OK):
+            self.skipTest('process can read a mode-000 directory')
+        with self.assertRaises(PermissionError):
+            self.snapshot()
 
 
 class AuditTests(unittest.TestCase):

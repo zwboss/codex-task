@@ -98,22 +98,38 @@ def repo_root(cwd, meta=None):
     return os.path.realpath(os.fsdecode(root)) if root else None
 
 
-def file_state(path, status):
-    state = dict(status=status, sha256=None)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return state
-    state['mode'] = stat.S_IMODE(info.st_mode)
+def _open_regular(path, flags):
+    # A file can become a FIFO or a symlink between lstat and open.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
+def _read_file_state(path, status, *, include_special=False):
+    info = path.lstat()
+    state = dict(status=status, sha256=None, mode=stat.S_IMODE(info.st_mode))
     if stat.S_ISLNK(info.st_mode):
         state['symlink'] = os.readlink(path)
     elif stat.S_ISREG(info.st_mode):
         digest = hashlib.sha256()
-        with path.open('rb') as f:
+        with open(path, 'rb', opener=_open_regular) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
             for block in iter(lambda: f.read(1024 * 1024), b''):
                 digest.update(block)
         state['sha256'] = digest.hexdigest()
+    elif not include_special:
+        return None
     return state
+
+
+def file_state(path, status):
+    try:
+        state = _read_file_state(path, status, include_special=True)
+        if state is not None:
+            return state
+    except OSError:
+        pass
+    # Git status and index evidence still applies to unreadable and deleted paths.
+    return dict(status=status, sha256=None)
 
 
 def head_log(root, timeout=300, meta=None):
@@ -187,15 +203,47 @@ def snapshot(meta, runs, *, timeout=300):
     root = Path(meta.get('repo_key') or meta['cwd'])
     files = {}
     if not meta['git']:
-        def fail(error):
-            raise error
-        for directory, dirs, names in os.walk(root, onerror=fail):
+        unreadable = []
+        special = 0
+
+        def walk_error(error):
+            if error.filename is None or Path(error.filename) == root:
+                raise error
+            unreadable.append(str(Path(error.filename).relative_to(root)))
+
+        for directory, dirs, names in os.walk(root, onerror=walk_error):
             base = Path(directory)
-            dirs[:] = [d for d in dirs if d != '.git' and base / d != runs]
-            for name in names + [d for d in dirs if (base / d).is_symlink()]:
+            descend = []
+            for name in dirs:
                 path = base / name
-                files[str(path.relative_to(root))] = file_state(path, '??')
-        return dict(files=files, head='')
+                if name == '.git' or path == runs:
+                    continue
+                try:
+                    if path.is_symlink():
+                        names.append(name)
+                    else:
+                        descend.append(name)
+                except OSError:
+                    unreadable.append(str(path.relative_to(root)))
+            dirs[:] = descend
+            for name in names:
+                path = base / name
+                relative = str(path.relative_to(root))
+                try:
+                    state = _read_file_state(path, '??')
+                except OSError:
+                    unreadable.append(relative)
+                    continue
+                if state is None:
+                    special += 1
+                else:
+                    files[relative] = state
+        result = dict(files=files, head='')
+        if unreadable:
+            result['unreadable'] = unreadable
+        if unreadable or special:
+            result['skipped'] = len(unreadable) + special
+        return result
     git = partial(git_bytes, root, timeout=timeout, meta=meta)
     entries = git('status', '--porcelain=v1', '--no-renames', '-z', '-uall')
     for entry in entries.split(b'\0'):
@@ -231,7 +279,14 @@ def changed_paths(before, after):
         # Compare the same scope even if the other endpoint was complete (or legacy).
         old = {p: v for p, v in old.items() if v['status'] != '!!'}
         new = {p: v for p, v in new.items() if v['status'] != '!!'}
-    return sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+    changes = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
+    for endpoint in (before, after):
+        unreadable = set(endpoint.get('unreadable', ()))
+        if unreadable:
+            # An unreadable directory can hide any of its descendants.
+            changes = {p for p in changes if p not in unreadable
+                       and all(str(parent) not in unreadable for parent in Path(p).parents)}
+    return sorted(changes)
 
 
 def new_commits(root, before, after, meta=None):
@@ -718,6 +773,9 @@ def audit_data(run, meta, runs, *, finalizing=False):
                or data.get('new_commits') or any(v['before'] != v['after'] for v in data['git'].values()))
     data['readonly_violation'] = bool(meta.get('readonly') and changes)
     if meta.get('readonly'):
+        for phase, snap in (('before', before), ('after', after)):
+            if snap and snap.get('unreadable'):
+                data['limitations'].append(f"{phase} snapshot could not read {len(snap['unreadable'])} entries.")
         if not changes and (data['limitations'] or any(c['possible_write'] for c in data['commands'])
                             or any(c['possible_write'] for c in data['mcp_calls'])):
             data['readonly_violation'] = None
