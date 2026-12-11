@@ -250,7 +250,11 @@ def start_run(a, *, prepare=None):
         sys.exit(f'codex-task: --verify-cmd: {error}')
     policy = load_policy()
     bound = a.role == 'review' and policy['review_model']   # the house names the reviewer
-    engine, model = choose(a.engine, a.model or (bound if bound and a.engine in (None, 'codex') else None), DEFAULT_MODEL)
+    engine, model = choose(
+        a.engine,
+        a.model or (bound if bound and a.engine in (None, 'codex') else None),
+        policy['default_model'] or DEFAULT_MODEL,
+    )
     effort = (a.effort or DEFAULT_EFFORT) if engine == 'codex' else a.effort
     if engine == 'codex' and policy['effort'] and effort != policy['effort']:  # checked first, before anything is read or started
         sys.exit(f"codex-task: 推理强度一律用 {policy['effort']}（策略文件），不接受 --effort {effort}")

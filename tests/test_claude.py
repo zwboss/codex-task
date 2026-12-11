@@ -254,6 +254,58 @@ class ClaudeTests(Harness):
         self.assertNotEqual(p_des.returncode, 0, p_des.stdout)
         self.assertIn('我的方案', p_des.stderr)
 
+    def test_policy_default_model_sets_omitted_codex_model_and_preserves_review_and_explicit(self):
+        self.env['CODEX_TASK_BINARY'] = str(ROOT / 'tests/fake_server.py')
+        policy = Path(self.env['CODEX_TASK_POLICY'])
+        policy.write_text(json.dumps(dict(
+            default_model='gpt-6.2-sol',
+            review_model='gpt-6.2-astra',
+            review_phrases=[RULE.strip()],
+        )))
+        # Work task omitting --model uses policy.default_model
+        p_work = self.run_cli('start', '--task', 'def-work', '--new', '--cwd', self.work,
+                              '--prompt-file', self.prompt_file('instant work'))
+        self.assertEqual(p_work.returncode, 0, p_work.stderr)
+        work_meta = json.loads(p_work.stdout.splitlines()[0])
+        self.assertEqual(work_meta['model'], 'gpt-6.2-sol')
+        self.wait(Path(work_meta['run']))
+        # Readonly non-review task omitting --model also uses policy.default_model
+        p_ro = self.run_cli('start', '--task', 'def-ro', '--new', '--readonly', '--cwd', self.work,
+                            '--prompt-file', self.prompt_file('instant inspect'))
+        self.assertEqual(p_ro.returncode, 0, p_ro.stderr)
+        ro_meta = json.loads(p_ro.stdout.splitlines()[0])
+        self.assertEqual(ro_meta['model'], 'gpt-6.2-sol')
+        self.wait(Path(ro_meta['run']))
+        # Explicit --model still overrides policy.default_model
+        p_exp = self.run_cli('start', '--task', 'def-exp', '--new', '--model', 'gpt-6.2-custom', '--cwd', self.work,
+                             '--prompt-file', self.prompt_file('instant custom'))
+        self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+        exp_meta = json.loads(p_exp.stdout.splitlines()[0])
+        self.assertEqual(exp_meta['model'], 'gpt-6.2-custom')
+        self.wait(Path(exp_meta['run']))
+        # Review omitting --model still uses policy.review_model over default_model
+        p_rev = self.run_cli('start', '--task', 'def-rev', '--new', '--role', 'review', '--readonly',
+                             '--cwd', self.work, '--prompt-file', self.prompt_file('instant look' + RULE))
+        self.assertEqual(p_rev.returncode, 0, p_rev.stderr)
+        rev_meta = json.loads(p_rev.stdout.splitlines()[0])
+        self.assertEqual(rev_meta['model'], 'gpt-6.2-astra')
+        self.wait(Path(rev_meta['run']))
+        # Invalid default_model (empty string / non-string) is refused
+        for bad in ('', '   ', 123):
+            policy.write_text(json.dumps(dict(default_model=bad)))
+            p_bad = self.run_cli('start', '--task', 'def-bad', '--new', '--cwd', self.work,
+                                 '--prompt-file', self.prompt_file('instant bad'))
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn('default_model', p_bad.stderr)
+        # Null default_model falls back cleanly to built-in DEFAULT_MODEL
+        policy.write_text(json.dumps(dict(default_model=None)))
+        p_null = self.run_cli('start', '--task', 'def-null', '--new', '--cwd', self.work,
+                              '--prompt-file', self.prompt_file('instant fallback'))
+        self.assertEqual(p_null.returncode, 0, p_null.stderr)
+        null_meta = json.loads(p_null.stdout.splitlines()[0])
+        self.assertEqual(null_meta['model'], 'gpt-6.2-astra')
+        self.wait(Path(null_meta['run']))
+
     def test_a_missing_login_says_so(self):
         run = self.review('nolog', 'auth', started=False, code=1)
         self.assertIn('AUTH_REQUIRED', self.meta(run)['reason'])

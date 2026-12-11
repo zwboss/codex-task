@@ -3,6 +3,7 @@
 File: $CODEX_TASK_POLICY, else ~/.config/codex-task/policy.json. Every key is optional:
 
   effort               only this --effort is accepted (e.g. "high")
+  default_model        default Codex model when --model is omitted (falls back to built-in default)
   review_phrases       sentences every --role review brief must contain
   confirm_phrase       sentence a --confirm brief must also contain
   review_rounds        at most this many review rounds per task; one --confirm round may follow
@@ -34,7 +35,7 @@ import os
 import re
 from pathlib import Path
 
-DEFAULTS = dict(effort=None, review_phrases=[], confirm_phrase=None, review_rounds=None, review_model=None, design_model=None,
+DEFAULTS = dict(effort=None, default_model=None, review_phrases=[], confirm_phrase=None, review_rounds=None, review_model=None, design_model=None,
                 draft_markers=[], protected_repos=[], blocked_ssh_hosts=[], block_claude=False,
                 masked_paths=[], masked_ssh_identities_of=[], root_hosts=[], task_template=None,
                 sandbox='danger-full-access', network_access=False, ops_root=None, deny_read=[], max_concurrent=None,
@@ -101,6 +102,10 @@ def load(env=None):
         if unknown:
             raise SystemExit(f'codex-task: unknown policy keys in {p}: {", ".join(sorted(unknown))}')
         policy.update(data)
+    if policy['default_model'] is not None:
+        if not isinstance(policy['default_model'], str) or not policy['default_model'].strip():
+            raise SystemExit(f'codex-task: default_model in {p} must be a non-empty string or null')
+        policy['default_model'] = policy['default_model'].strip()
     for key in ('notify_command', 'notify_origin_env'):
         value = policy[key]
         if not isinstance(value, list) or not all(isinstance(arg, str) and '\0' not in arg for arg in value):
